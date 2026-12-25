@@ -8,6 +8,10 @@ setlocal EnableExtensions DisableDelayedExpansion
 title Freefall
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\freefall-windows.exe"
+if exist "%HERE%bin\freefall-app.exe" (
+  start "" "%HERE%bin\freefall-app.exe"
+  exit /b 0
+)
 
 echo Windows preview: Freefall plans each task and shows what it would do.
 echo It does not click or type yet.

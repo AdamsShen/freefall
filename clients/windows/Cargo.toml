@@ -62,3 +62,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
 ]
+
+[[bin]]
+name = "freefall-app"
+path = "src/bin/app.rs"
