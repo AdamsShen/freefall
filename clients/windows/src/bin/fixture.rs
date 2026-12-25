@@ -28,7 +28,7 @@ mod app {
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+        RegisterClassW, SW_SHOW, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
         WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
@@ -36,6 +36,7 @@ mod app {
     pub const NAME_ID: i32 = 1;
     pub const PASSWORD_ID: i32 = 2;
     pub const BUTTON_ID: i32 = 3;
+    pub const STATUS_ID: i32 = 4;
     /// The fixture's secret: the test checks it never leaves the client.
     pub const SECRET: &str = "fixture-secret-7f3a";
     const LIFETIME_MS: u32 = 120_000;
@@ -59,6 +60,12 @@ mod app {
             {
                 println!("pressed name={}", text(hwnd, NAME_ID));
                 let _ = std::io::stdout().flush();
+                // SAFETY: the status label is our own child window.
+                unsafe {
+                    if let Ok(status) = GetDlgItem(Some(hwnd), STATUS_ID) {
+                        let _ = SetWindowTextW(status, w!("Pressed"));
+                    }
+                }
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -128,7 +135,7 @@ mod app {
                 120,
                 120,
                 440,
-                200,
+                230,
                 None,
                 None,
                 Some(instance.into()),
@@ -161,6 +168,7 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
+            child(hwnd, w!("STATIC"), w!("No press yet"), 0, STATUS_ID, [100, 156, 200, 20])?;
             let _ = ShowWindow(hwnd, SW_SHOW);
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());

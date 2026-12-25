@@ -20,6 +20,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame};
+use freefall_client_core::host::{Host, HostEvent, HostOptions};
 use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::safety::{Decision, InputArbiter};
@@ -189,8 +190,10 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     let script = repo().join(".scratch").join("windows-e2e-script.txt");
     std::fs::create_dir_all(script.parent().unwrap()).unwrap();
     std::fs::write(&script, "done \"nothing yet\"\n").unwrap();
-    let (_brain, url) = brain(&script);
+    // Starting the brain spawns a process. After an earlier capture thread has
+    // exited, that spawn crashes unless this thread has joined COM first.
     win::init().unwrap();
+    let (_brain, url) = brain(&script);
     let fx = fixture();
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -281,7 +284,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
         {
             break;
         }
-        if last.elapsed() > Duration::from_millis(500) {
+        if last.elapsed() > Duration::from_millis(200) {
             c.capture_once().unwrap();
             last = Instant::now();
         }
@@ -311,6 +314,133 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     );
     assert!(reads.borrow().iter().all(|r| *r == target));
     assert!(frames.borrow().iter().all(|(o, _, _)| *o == Some(target)));
+}
+
+#[test]
+fn a_target_on_the_second_display_can_be_captured_and_pressed() {
+    if !enabled() {
+        return;
+    }
+    let script = repo().join(".scratch").join("windows-e2e-second-display.txt");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "done \"nothing yet\"\n").unwrap();
+    win::init().unwrap();
+    let (_brain, url) = brain(&script);
+    let fx = fixture();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+
+    let probe = win::backends(None, false).unwrap();
+    let Some(bounds) = probe.capture.display_bounds(2) else {
+        eprintln!("skipped: no second display");
+        return;
+    };
+    drop(probe);
+
+    // SAFETY: the fixture window is on this desktop; moving it does not take focus from the test.
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+        use windows::core::w;
+        let hwnd = FindWindowW(w!("FreefallFixture"), w!("Freefall Fixture")).expect("fixture window");
+        let x = bounds[0] as i32 + 140;
+        let y = bounds[1] as i32 + 160;
+        SetWindowPos(hwnd, Some(HWND::default()), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER).unwrap();
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        GetWindowRect(hwnd, &mut rect).unwrap();
+        assert!(
+            rect.left >= bounds[0] as i32 && rect.top >= bounds[1] as i32,
+            "fixture stayed off the second display: {rect:?} {bounds:?}"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    let target = win::find_target("freefall-fixture").unwrap();
+    let mut b = win::backends(Some(target), true).unwrap();
+    let trees = Rc::new(RefCell::new(Vec::new()));
+    let frames = Rc::new(RefCell::new(Vec::new()));
+    b.ax = Box::new(RecordingAx {
+        inner: b.ax,
+        trees: trees.clone(),
+        reads: Rc::new(RefCell::new(Vec::new())),
+    });
+    b.capture = Box::new(RecordingCapture {
+        inner: b.capture,
+        frames: frames.clone(),
+    });
+
+    let mut cfg = ClientConfig::new(CLIENT_NAME);
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 2,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(cfg, t, b);
+    c.start(Duration::from_secs(10)).unwrap();
+    assert!(c.capture_once().unwrap(), "second-display frame: {:?}", c.log);
+
+    let (owner, w, h) = *frames.borrow().last().unwrap();
+    assert_eq!(owner, Some(target), "the frame came from the window on the second display");
+    let tree = trees.borrow().last().unwrap().clone();
+    let (table, _) = privacy::element_table(&tree, target, [w, h]);
+    let field = table
+        .iter()
+        .find(|e| e.role == "field")
+        .unwrap_or_else(|| panic!("no field in {table:?}"));
+    let button = table
+        .iter()
+        .find(|e| e.title.as_deref() == Some("Press me"))
+        .unwrap_or_else(|| panic!("no button in {table:?}"));
+    std::fs::write(
+        &script,
+        format!(
+            "type #{} \"second display\"\npress #{}\ndone \"pressed\"\n",
+            field.n.unwrap(),
+            button.n.unwrap()
+        ),
+    )
+    .unwrap();
+
+    c.send_text("fill in the name and press the button").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut last = Instant::now();
+    let pressed;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the second-display target was not pressed: {:?} {:?}",
+            c.results,
+            c.log
+        );
+        let _ = c.pump(Duration::from_millis(100)).unwrap();
+        if let Ok(line) = fx.out.recv_timeout(Duration::from_millis(10)) {
+            pressed = line;
+            break;
+        }
+        if last.elapsed() > Duration::from_millis(500) {
+            c.capture_once().unwrap();
+            last = Instant::now();
+        }
+    }
+    assert!(
+        c.results.iter().any(|r| r.ok && r.observed.as_ref().is_some_and(|o| o["via"] == "ax-press")),
+        "{:?}",
+        c.results
+    );
+    assert!(pressed.starts_with("pressed name="), "{pressed}");
+    assert_eq!(pressed, "pressed name=second display");
+    let (_, w, h) = *frames.borrow().last().unwrap();
+    assert!(w > 0 && h > 0, "second-display frame was empty");
 }
 
 #[test]
@@ -431,4 +561,293 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
             .contains("off_target_window")
     );
     assert!(b.input.held().is_empty(), "nothing went down");
+}
+
+#[test]
+fn a_password_field_is_found_and_blacked_out_of_the_frame() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fixture = fixture();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut fields = Vec::new();
+    while Instant::now() < deadline {
+        fields = win::probe::password_field_rects().unwrap();
+        if !fields.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!fields.is_empty(), "the fixture password field was not found");
+    let mut backends = win::backends(None, false).unwrap();
+    let bounds = backends.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    let frame = backends.capture.grab(1, &plan).unwrap();
+    let path = repo().join(".scratch").join("password-frame.jpg");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &frame.jpeg).unwrap();
+    let field = fields[0];
+    let scale_x = frame.width as f64 / bounds[2];
+    let scale_y = frame.height as f64 / bounds[3];
+    let x = ((field[0] - bounds[0] + field[2] / 2.0) * scale_x) as i64;
+    let y = ((field[1] - bounds[1] + field[3] / 2.0) * scale_y) as i64;
+    let python = std::env::var("FREEFALL_PYTHON").unwrap_or_else(|_| "python".into());
+    let script = format!(
+        "from PIL import Image; im=Image.open(r'{}').convert('RGB'); p=im.getpixel(({}, {})); print(sum(p))",
+        path.display(),
+        x,
+        y
+    );
+    let out = Command::new(python).args(["-c", &script]).output().unwrap();
+    let sum: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(999);
+    assert!(sum < 40, "password pixel was not black: {sum} at {x},{y}; stderr {}", String::from_utf8_lossy(&out.stderr));
+    let _ = fixture;
+}
+
+#[test]
+fn the_second_display_can_be_captured_when_it_is_connected() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut backends = win::backends(None, false).unwrap();
+    let Some(bounds) = backends.capture.display_bounds(2) else {
+        eprintln!("skipped: no second display");
+        return;
+    };
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 2 }, bounds, &[]).unwrap();
+    let frame = backends.capture.grab(2, &plan).unwrap();
+    assert_eq!(&frame.jpeg[..2], &[0xFF, 0xD8]);
+    assert!(frame.width > 0 && frame.height > 0, "{bounds:?}");
+}
+
+#[test]
+fn a_password_manager_window_is_blacked_out_of_the_frame() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let dir = repo().join(".scratch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("KeePassXC.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_freefall-fixture"), &exe).unwrap();
+    let mut child = Command::new(&exe).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut rects = Vec::new();
+    while Instant::now() < deadline {
+        rects = win::probe::password_manager_windows();
+        if !rects.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!rects.is_empty(), "the KeePassXC window was not listed");
+    let mut backends = win::backends(None, false).unwrap();
+    let bounds = backends.capture.display_bounds(1).unwrap();
+    let mut plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    plan.hide = privacy::hidden_rects(&rects, plan.region);
+    plan.hide_password_managers = true;
+    let frame = backends.capture.grab(1, &plan).unwrap();
+    let path = dir.join("vault-frame.jpg");
+    std::fs::write(&path, &frame.jpeg).unwrap();
+    let rect = rects[0];
+    let scale_x = frame.width as f64 / bounds[2];
+    let scale_y = frame.height as f64 / bounds[3];
+    let x = ((rect[0] - bounds[0] + rect[2] / 2.0) * scale_x) as i64;
+    let y = ((rect[1] - bounds[1] + rect[3] / 2.0) * scale_y) as i64;
+    let python = std::env::var("FREEFALL_PYTHON").unwrap_or_else(|_| "python".into());
+    let script = format!(
+        "from PIL import Image; im=Image.open(r'{}').convert('RGB'); p=im.getpixel(({}, {})); print(sum(p))",
+        path.display(),
+        x,
+        y
+    );
+    let out = Command::new(python).args(["-c", &script]).output().unwrap();
+    let sum: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(999);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        sum < 40,
+        "password manager pixel was not black: {sum} at {x},{y}; stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn the_companion_overlay_is_absent_from_a_captured_frame() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let mut app = Command::new(env!("CARGO_BIN_EXE_freefall-app"))
+        .current_dir(repo())
+        .env("FREEFALL_OVERLAY_DUMP", "1")
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let mut backends = win::backends(None, false).unwrap();
+    let bounds = backends.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    let frame = backends.capture.grab(1, &plan).unwrap();
+    let path = repo().join(".scratch").join("overlay-frame.jpg");
+    std::fs::write(&path, &frame.jpeg).unwrap();
+    let scale_x = frame.width as f64 / bounds[2];
+    let scale_y = frame.height as f64 / bounds[3];
+    let x = (80.0 * scale_x) as i64;
+    let y = (40.0 * scale_y) as i64;
+    let python = std::env::var("FREEFALL_PYTHON").unwrap_or_else(|_| "python".into());
+    let script = format!(
+        "from PIL import Image; frame=Image.open(r'{}').convert('RGB'); print(sum(frame.getpixel(({}, {}))))",
+        path.display(),
+        x,
+        y
+    );
+    let out = Command::new(&python).args(["-c", &script]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let frame_sum: u32 = text.trim().parse().unwrap_or(999);
+    let badge: u32 = std::fs::read_to_string(std::env::temp_dir().join("freefall-overlay-state.txt"))
+        .ok()
+        .and_then(|body| body.lines().nth(2)?.parse().ok())
+        .unwrap_or(999);
+    let _ = app.kill();
+    let _ = app.wait();
+    assert!(badge < 120, "the companion badge was not painted: {badge}");
+    assert!(
+        frame_sum.abs_diff(badge) > 40,
+        "the captured frame still shows the companion badge: frame {frame_sum} badge {badge}"
+    );
+}
+
+#[test]
+fn drive_returns_control_when_the_user_moves_the_mouse() {
+    if std::env::var("FREEFALL_DRIVE_E2E").as_deref() != Ok("1") {
+        eprintln!("skipped: set FREEFALL_DRIVE_E2E=1 with a real model brain");
+        return;
+    }
+    let url = std::env::var("FREEFALL_BRAIN_URL").expect("FREEFALL_BRAIN_URL");
+    let token = std::env::var("FREEFALL_OWNER_TOKEN").expect("FREEFALL_OWNER_TOKEN");
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+    let monitor = win::monitor::Monitor::start().unwrap();
+    let nudge = || {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 6,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        // SAFETY: one initialized mouse record, untagged so the hook treats it as the user.
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SendInput(&[input], size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32) };
+    };
+    unsafe {
+        let mut point = windows::Win32::Foundation::POINT::default();
+        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).unwrap();
+        for _ in 0..4 {
+            nudge();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        windows::Win32::UI::WindowsAndMessaging::SetCursorPos(point.x, point.y).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let seen = monitor.drain();
+    assert!(
+        seen.iter().filter(|e| matches!(e.kind, freefall_client_core::safety::UserEventKind::MouseMove)).count() >= 3,
+        "the hook did not see the pointer moves: {seen:?}"
+    );
+    let wiggling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_wiggle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wiggle_flag = wiggling.clone();
+    let stop_flag = stop_wiggle.clone();
+    let wiggle_thread = std::thread::spawn(move || {
+        while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            if wiggle_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                nudge();
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+    let backends = win::backends(None, false).unwrap();
+    let mut options = HostOptions::new(CLIENT_NAME, &url);
+    options.mode = Mode::Drive;
+    options.allow_drive = true;
+    options.ask_confirm = true;
+    options.owner_token = Some(token);
+    options.display = Some(1);
+    let transport = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+    let (mut host, _) = Host::connect_with(
+        options,
+        transport,
+        backends,
+        Box::new(move || monitor.drain()),
+    )
+    .unwrap();
+
+    // SAFETY: reading and moving the pointer on this desktop.
+    let start = unsafe {
+        let mut point = windows::Win32::Foundation::POINT::default();
+        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).unwrap();
+        point
+    };
+    host.submit("In the Freefall Fixture window, click the Name field and type hello drive takeover.")
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut working = false;
+    let mut wiggled = false;
+    let mut took_over = false;
+    let mut notes = Vec::new();
+    while Instant::now() < deadline {
+        for event in host.poll(Duration::from_millis(40)).unwrap() {
+            if matches!(&event, HostEvent::Label(label) if label == "Working") {
+                working = true;
+            }
+            notes.push(format!("{event:?}"));
+            if let HostEvent::Confirm { id, .. } = &event {
+                host.reply_confirm(id, true).unwrap();
+            }
+            if let HostEvent::Command { ok: false, error: Some(error), .. } = &event
+                && error.contains("interrupted")
+            {
+                took_over = true;
+            }
+            if let HostEvent::Log(line) = &event
+                && line.contains("takeover")
+            {
+                took_over = true;
+            }
+        }
+        // Three moves inside 250 ms take over, and only while a command is in flight.
+        if working && !took_over {
+            wiggled = true;
+            wiggling.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if took_over {
+            break;
+        }
+    }
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(start.x, start.y);
+    }
+    stop_wiggle.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = wiggle_thread.join();
+    assert!(wiggled, "Drive never started working: {notes:?}");
+    assert!(took_over, "moving the mouse did not take Drive back: {notes:?}");
 }

@@ -35,7 +35,8 @@ class FakeLiveBackend:
     def __init__(self, model: str = "fixture", *, script=None, silence_ms: int = 300, think_s: float = 0.0):
         self.model = model or "fixture"
         self.name = f"fake:{self.model}"
-        self.script = list(script if script is not None else FIXTURE_SCRIPT)
+        default = [] if self.model == "live" else FIXTURE_SCRIPT
+        self.script = list(script if script is not None else default)
         self.silence_s = silence_ms / 1000
         self.think_s = think_s
         self.q: asyncio.Queue[LiveEvent] = asyncio.Queue()
@@ -70,6 +71,15 @@ class FakeLiveBackend:
             await self.q.put(LiveEvent("transcript_in", text=f"(utterance {self._utterance + 1})", final=True))
             if self._utterance < len(self.script):
                 asyncio.get_running_loop().create_task(self._respond(self.script[self._utterance]))
+            else:
+                # A short tone so a client can hear that Live returned speech.
+                tone = bytearray()
+                for i in range(48_000):
+                    sample = 8000 if (i // 20) % 2 == 0 else -8000
+                    tone += int(sample).to_bytes(2, "little", signed=True)
+                await self.q.put(LiveEvent("audio_out", audio=bytes(tone)))
+                await self.q.put(LiveEvent("transcript_out", text="ok"))
+                await self.q.put(LiveEvent("turn_complete"))
             self._utterance += 1
 
     async def _respond(self, calls) -> None:
