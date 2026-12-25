@@ -40,6 +40,10 @@ pub struct ClientConfig {
     /// Black out password manager windows in every frame (on by default;
     /// `--show-password-managers` turns it off).
     pub hide_password_managers: bool,
+    /// Declare `draw`. Off until the overlay can show the richer lines.
+    pub draw: bool,
+    /// Declare `live` and `voice.out`.
+    pub live: bool,
 }
 
 impl ClientConfig {
@@ -53,6 +57,8 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
+            draw: false,
+            live: false,
         }
     }
 }
@@ -188,6 +194,9 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// Thinking or Working: the brain is still on a task, so user input takes over
+    /// even between commands. Listening or Paused clears it.
+    task_active: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -203,8 +212,14 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Draw and point lines the overlay has not taken yet.
+    pub shows: Vec<String>,
+    /// Agent speech, PCM16 24 kHz mono, not yet played.
+    pub voice: Vec<Vec<u8>>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// A confirm the app has not answered. Only `ConfirmPolicy::Ask` holds one.
+    pending_confirm: Option<ConfirmRequest>,
 }
 
 impl<T: Transport> Client<T> {
@@ -228,6 +243,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            task_active: false,
             monitor: None,
             clicked: None,
             secure_focus: false,
@@ -236,6 +252,9 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            pending_confirm: None,
+            shows: Vec::new(),
+            voice: Vec::new(),
         }
     }
 
@@ -270,6 +289,13 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.draw {
+            capabilities.push("draw".into());
+        }
+        if self.cfg.live {
+            capabilities.push("live".into());
+            capabilities.push("voice.out".into());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -345,6 +371,34 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// One push-to-talk or Live chunk. PCM16, 24 kHz, mono.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.ids += 1;
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.ids as u32, pcm);
+        self.t.send_binary(frame)
+    }
+
+    /// End the utterance. The pointer is where a spoken click lands.
+    pub fn end_audio(&mut self, x: f64, y: f64) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({ "pointer": { "x": x, "y": y } }))
+    }
+
+    pub fn live_start(&mut self, speak: bool) -> Result<(), String> {
+        self.live_start_with(speak, None)
+    }
+
+    pub fn live_start_with(&mut self, speak: bool, provider: Option<&str>) -> Result<(), String> {
+        let mut data = json!({ "speak": speak });
+        if let Some(provider) = provider {
+            data["provider"] = json!(provider);
+        }
+        self.send(ev::LIVE_START, &data)
+    }
+
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -368,6 +422,13 @@ impl<T: Transport> Client<T> {
             // Read before the grab; the backend reads again after it (CapturePlan::hidden_after_grab).
             plan.hide = privacy::hidden_rects(&self.b.capture.password_manager_windows(), plan.region);
             plan.hide_password_managers = true;
+        }
+        match self.b.capture.password_field_rects() {
+            Ok(fields) => plan.hide.extend(privacy::hidden_rects(&fields, plan.region)),
+            Err(why) => {
+                self.log.push(format!("frame held: {why}"));
+                return Ok(false);
+            }
         }
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
@@ -459,7 +520,12 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(frame)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&frame) {
+                    self.voice.push(pcm.to_vec());
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -472,6 +538,7 @@ impl<T: Transport> Client<T> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
+                self.task_active = matches!(l.label.as_str(), "Thinking" | "Working");
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
@@ -490,17 +557,23 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                // The summary is the line asked about: a typed value prints as its length.
-                self.log
-                    .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                if self.cfg.confirm == ConfirmPolicy::Ask && !self.stopped && self.pending_confirm.is_none() {
+                    self.log
+                        .push(without_typed_text(&format!("confirm pending: {}", r.summary)));
+                    self.pending_confirm = Some(r.clone());
+                } else {
+                    let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                    // The summary is the line asked about: a typed value prints as its length.
+                    self.log
+                        .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
+                    self.send(
+                        ev::CONFIRM_REPLY,
+                        &ConfirmReply {
+                            confirm_id: r.confirm_id.clone(),
+                            approved,
+                        },
+                    )?;
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -525,9 +598,35 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::Ink(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    /// The confirm the app still has to answer, if any.
+    pub fn pending_confirm(&self) -> Option<&ConfirmRequest> {
+        self.pending_confirm.as_ref()
+    }
+
+    /// Answer the held confirm. A different id, or none held, is an error and sends nothing.
+    pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        let Some(pending) = self.pending_confirm.as_ref() else {
+            return Err("no confirmation is waiting".into());
+        };
+        if pending.confirm_id != confirm_id {
+            return Err("that confirmation is not the one waiting".into());
+        }
+        let pending = self.pending_confirm.take().expect("checked");
+        let approved = approved && !self.stopped;
+        self.log
+            .push(without_typed_text(&format!("confirm {:?}: {}", approved, pending.summary)));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: pending.confirm_id,
+                approved,
+            },
+        )
     }
 
     /// Run queued commands up to a `wait` that is not over, and send their
@@ -590,6 +689,10 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let lines::Line::Show { line } = &line {
+            self.shows.push(line.clone());
+            return Ok(json!({ "via": "overlay" }));
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -871,7 +974,7 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let busy = interrupts && (self.task_active || !self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -883,6 +986,9 @@ impl<T: Transport> Client<T> {
         };
         let released = self.release_input();
         self.wake = None;
+        if d == Decision::Interrupt {
+            self.log.push("takeover: user input".into());
+        }
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
         self.finished.extend(cmd_ids.iter().map(|id| CommandResult {

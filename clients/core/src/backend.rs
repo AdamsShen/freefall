@@ -34,6 +34,12 @@ pub trait Capture {
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         Vec::new()
     }
+    /// On-screen password fields, `[x, y, w, h]` in global points.
+    /// `Err` means the check failed: the session holds the frame and sends nothing.
+    /// Default: none, for a backend that cannot see password fields.
+    fn password_field_rects(&self) -> Result<Vec<[f64; 4]>, String> {
+        Ok(Vec::new())
+    }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set,
     /// with `plan.hide` blacked out (`privacy::black_out`) before encoding.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).

@@ -132,6 +132,8 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Hold the request until the app answers. A headless client never uses this.
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

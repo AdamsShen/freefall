@@ -1,0 +1,449 @@
+//! A session the app can drive: connect, submit, poll, stop, switch mode.
+//!
+//! The command line still runs one request and exits. This host keeps the
+//! session open and turns brain events into callbacks the window can show.
+//! Drive stays refused until the app has a consent flow.
+
+use std::time::{Duration, Instant};
+
+use crate::backend::Backends;
+use crate::disclosure;
+use crate::privacy::{CaptureScope, TargetBinding, private_display};
+use crate::protocol::{BrainEvent, Mode, SessionCreated};
+use crate::safety::ConfirmPolicy;
+use crate::session::{Client, ClientConfig, UserMonitor};
+use crate::transport::{Transport, WsTransport};
+
+/// What the window shows. Typed text is not included.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostEvent {
+    Connected { session: String, brain: String, disclosure: String },
+    Label(String),
+    Say(String),
+    Task { state: String, title: String },
+    Confirm { id: String, summary: String, countdown_s: f64 },
+    Point { shape: String, x: Option<f64>, y: Option<f64> },
+    /// A draw or point line, in frame pixels.
+    Show(String),
+    /// Agent speech waiting to be played.
+    Voice(Vec<u8>),
+    Error { code: String, message: String },
+    Command { id: String, ok: bool, error: Option<String> },
+    Stopped,
+    Log(String),
+}
+
+/// How to open a session. `drive` is rejected by [`Host::connect`].
+#[derive(Debug, Clone)]
+pub struct HostOptions {
+    pub client_name: String,
+    pub brain: String,
+    pub mode: Mode,
+    pub private: Option<String>,
+    pub target: Option<TargetBinding>,
+    pub hide_password_managers: bool,
+    pub owner_token: Option<String>,
+    /// The app asks. The command line keeps the default deny.
+    pub ask_confirm: bool,
+    /// Full-screen display. None keeps the session default.
+    pub display: Option<u32>,
+    /// The app's Drive consent. The command line never sets this.
+    pub allow_drive: bool,
+    pub draw: bool,
+    pub live: bool,
+}
+
+impl HostOptions {
+    pub fn new(client_name: &str, brain: &str) -> Self {
+        Self {
+            client_name: client_name.into(),
+            brain: brain.into(),
+            mode: Mode::DryRun,
+            private: None,
+            target: None,
+            hide_password_managers: true,
+            owner_token: None,
+            ask_confirm: false,
+            display: None,
+            allow_drive: false,
+            draw: false,
+            live: false,
+        }
+    }
+}
+
+pub struct Host<T: Transport> {
+    client: Client<T>,
+    options: HostOptions,
+    seen_results: usize,
+    seen_log: usize,
+    last_frame: Instant,
+    task_open: bool,
+    reported_stop: bool,
+}
+
+impl Host<WsTransport> {
+    /// Connect to the brain and open a session. Sends no frame.
+    pub fn connect(options: HostOptions, backends: Backends, monitor: UserMonitor) -> Result<(Self, Vec<HostEvent>), String> {
+        let transport = WsTransport::connect(&options.brain, Duration::from_secs(5))?;
+        Self::connect_with(options, transport, backends, monitor)
+    }
+}
+
+impl<T: Transport> Host<T> {
+    pub fn connect_with(
+        options: HostOptions,
+        transport: T,
+        backends: Backends,
+        monitor: UserMonitor,
+    ) -> Result<(Self, Vec<HostEvent>), String> {
+        if options.mode == Mode::Drive && !options.allow_drive {
+            return Err("drive mode needs the app's consent flow, which this host does not have yet".into());
+        }
+        if options.mode == Mode::Background && options.private.is_none() {
+            return Err("background mode acts on one app: name the app first".into());
+        }
+        let mut cfg = ClientConfig::new(&options.client_name);
+        cfg.mode = options.mode;
+        cfg.hide_password_managers = options.hide_password_managers;
+        cfg.owner_token = options.owner_token.clone();
+        cfg.confirm = if options.ask_confirm {
+            ConfirmPolicy::Ask
+        } else {
+            ConfirmPolicy::Deny
+        };
+        cfg.drive_consent = options.mode == Mode::Drive && options.allow_drive;
+        cfg.draw = options.draw;
+        cfg.live = options.live;
+        if let Some(name) = &options.private {
+            let target = options.target.ok_or("background mode needs the app instance to bind")?;
+            let display = match backends.capture.displays().as_slice() {
+                [] => return Err("no display".into()),
+                [only] => only.id,
+                displays if cfg.platform.as_deref() == Some("windows") => {
+                    private_display(target, displays, &backends.capture.windows())
+                        .ok_or_else(|| format!("no visible window of {name:?} on any display"))?
+                }
+                _ => 1,
+            };
+            cfg.scope = CaptureScope::Private {
+                display,
+                binding: target,
+                name: name.clone(),
+            };
+        } else if let Some(display) = options.display {
+            cfg.scope = CaptureScope::FullScreen { display };
+        }
+        let mut client = Client::new(cfg, transport, backends);
+        client.set_user_monitor(monitor);
+        let created = client.start(Duration::from_secs(5))?;
+        let events = vec![connected(&created)];
+        Ok((
+            Self {
+                client,
+                options,
+                seen_results: 0,
+                seen_log: 0,
+                last_frame: Instant::now(),
+                task_open: false,
+                reported_stop: false,
+            },
+            events,
+        ))
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.options.mode
+    }
+
+    pub fn task_open(&self) -> bool {
+        self.task_open
+    }
+
+    /// Capture once, then send the request. A blank request sends nothing.
+    pub fn submit(&mut self, text: &str) -> Result<Vec<HostEvent>, String> {
+        if text.trim().is_empty() {
+            return Err("the request is empty".into());
+        }
+        if self.client.stopped() {
+            return Err("stopped: Esc pressed twice".into());
+        }
+        if self.task_open {
+            return Err("a task is already running".into());
+        }
+        self.client.capture_once()?;
+        self.client.send_text(text.trim())?;
+        self.task_open = true;
+        self.last_frame = Instant::now();
+        Ok(self.drain_local())
+    }
+
+    /// Read the brain, refresh the frame about once a second, and return what changed.
+    pub fn poll(&mut self, timeout: Duration) -> Result<Vec<HostEvent>, String> {
+        self.client.poll_user()?;
+        let mut events = Vec::new();
+        if self.client.stopped() && !self.reported_stop {
+            self.reported_stop = true;
+            self.task_open = false;
+            events.push(HostEvent::Stopped);
+        }
+        if let Some(event) = self.client.pump(timeout)? {
+            events.extend(self.from_brain(event));
+        }
+        if self.task_open && self.last_frame.elapsed() >= Duration::from_secs(1) {
+            self.client.capture_once()?;
+            self.last_frame = Instant::now();
+        }
+        events.extend(self.drain_local());
+        Ok(events)
+    }
+
+    pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        self.client.reply_confirm(confirm_id, approved)
+    }
+
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.client.send_audio(pcm)
+    }
+
+    pub fn end_audio(&mut self, x: f64, y: f64) -> Result<(), String> {
+        self.client.end_audio(x, y)
+    }
+
+    pub fn live_start(&mut self, speak: bool) -> Result<(), String> {
+        self.live_start_with(speak, None)
+    }
+
+    pub fn live_start_with(&mut self, speak: bool, provider: Option<&str>) -> Result<(), String> {
+        self.client.live_start_with(speak, provider)
+    }
+
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.client.live_stop()
+    }
+
+    /// Stop the open task the way Esc twice does. The session stays stopped.
+    pub fn stop(&mut self) -> Result<Vec<HostEvent>, String> {
+        use crate::safety::{UserEvent, UserEventKind};
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        self.client.on_user_event(esc(0.0))?;
+        self.client.on_user_event(esc(0.2))?;
+        self.task_open = false;
+        self.reported_stop = true;
+        let mut events = vec![HostEvent::Stopped];
+        events.extend(self.drain_local());
+        Ok(events)
+    }
+
+    fn from_brain(&mut self, event: BrainEvent) -> Vec<HostEvent> {
+        match event {
+            BrainEvent::Label(label) => vec![HostEvent::Label(label.label)],
+            BrainEvent::Say(say) => vec![HostEvent::Say(say.text)],
+            BrainEvent::TaskUpdated(task) => {
+                if matches!(task.state.as_str(), "done" | "stopped") {
+                    self.task_open = false;
+                }
+                vec![HostEvent::Task {
+                    state: task.state,
+                    title: task.title,
+                }]
+            }
+            BrainEvent::ConfirmRequest(request) => vec![HostEvent::Confirm {
+                id: request.confirm_id,
+                summary: request.summary,
+                countdown_s: request.countdown_s,
+            }],
+            BrainEvent::Error(error) => vec![HostEvent::Error {
+                code: error.code,
+                message: error.message,
+            }],
+            BrainEvent::Ink(data) => vec![HostEvent::Point {
+                shape: data
+                    .get("shape")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ink")
+                    .to_string(),
+                x: data.pointer("/params/x").and_then(|v| v.as_f64()),
+                y: data.pointer("/params/y").and_then(|v| v.as_f64()),
+            }],
+            BrainEvent::SessionCreated(_) | BrainEvent::Commands(_) | BrainEvent::AxQuery(_) | BrainEvent::Other(_) => {
+                Vec::new()
+            }
+        }
+    }
+
+    fn drain_local(&mut self) -> Vec<HostEvent> {
+        let mut events = Vec::new();
+        for result in self.client.results.iter().skip(self.seen_results) {
+            events.push(HostEvent::Command {
+                id: result.cmd_id.clone(),
+                ok: result.ok,
+                error: result.error.clone(),
+            });
+        }
+        self.seen_results = self.client.results.len();
+        for line in self.client.log.iter().skip(self.seen_log) {
+            events.push(HostEvent::Log(line.clone()));
+        }
+        self.seen_log = self.client.log.len();
+        for line in self.client.shows.drain(..) {
+            events.push(HostEvent::Show(line));
+        }
+        for pcm in self.client.voice.drain(..) {
+            events.push(HostEvent::Voice(pcm));
+        }
+        events
+    }
+}
+
+fn connected(created: &SessionCreated) -> HostEvent {
+    HostEvent::Connected {
+        session: created.session.clone(),
+        brain: created.brain.clone(),
+        disclosure: disclosure::line(created, &disclosure::env_base_url),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fakes;
+    use crate::protocol::{encode, ev};
+    use crate::transport::{Incoming, mem_pair};
+    use serde_json::json;
+
+    #[test]
+    fn drive_and_unbound_background_are_refused_before_a_session() {
+        let (transport, _brain) = mem_pair();
+        let mut drive = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
+        drive.mode = Mode::Drive;
+        let err = Host::connect_with(drive, transport, fakes::backends(None).0, Box::new(Vec::new))
+            .err()
+            .unwrap();
+        assert!(err.contains("drive mode"), "{err}");
+
+        let (transport, _brain) = mem_pair();
+        let mut background = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
+        background.mode = Mode::Background;
+        let err = Host::connect_with(background, transport, fakes::backends(None).0, Box::new(Vec::new))
+            .err()
+            .unwrap();
+        assert!(err.contains("name the app"), "{err}");
+    }
+
+    #[test]
+    fn a_dry_run_reports_the_reply_the_step_the_confirm_and_the_end() {
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            let created = json!({"session": "s_1", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            // The host captures before the request. Drop the frame and its metadata.
+            let mut saw_text = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && !saw_text {
+                match brain.recv(Duration::from_millis(200)) {
+                    Ok(Some(Incoming::Text(text))) if text.contains(ev::INPUT_TEXT_APPEND) => saw_text = true,
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+            assert!(saw_text, "the request never arrived");
+            let say = json!({"text": "planned scroll"});
+            brain.send_text(encode(ev::SAY, Some("s_1"), 1.0, 2, &say)).unwrap();
+            let confirm = json!({"confirm_id": "k_1", "summary": "Delete the file", "countdown_s": 8.0});
+            brain
+                .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 3, &confirm))
+                .unwrap();
+            let task = json!({"task_id": 1, "state": "done", "title": "scroll"});
+            brain
+                .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 4, &task))
+                .unwrap();
+            // The confirm reply, if the host sends one.
+            let mut reply = None;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(Some(Incoming::Text(text))) = brain.recv(Duration::from_millis(100))
+                    && text.contains(ev::CONFIRM_REPLY)
+                {
+                    reply = Some(text);
+                    break;
+                }
+            }
+            reply
+        });
+
+        let mut options = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
+        options.ask_confirm = true;
+        let (mut host, opened) =
+            Host::connect_with(options, transport, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
+        assert!(matches!(opened.as_slice(), [HostEvent::Connected { .. }]));
+        host.submit("scroll down").unwrap();
+
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            events.extend(host.poll(Duration::from_millis(50)).unwrap());
+            if events.iter().any(|e| matches!(e, HostEvent::Task { state, .. } if state == "done")) {
+                break;
+            }
+        }
+        assert!(events.iter().any(|e| matches!(e, HostEvent::Say(text) if text == "planned scroll")), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, HostEvent::Confirm { id, summary, .. } if id == "k_1" && summary == "Delete the file")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, HostEvent::Task { state, title } if state == "done" && title == "scroll")),
+            "{events:?}"
+        );
+        host.reply_confirm("k_1", false).unwrap();
+        let reply = brain_side.join().unwrap().expect("confirm reply");
+        assert!(reply.contains("\"approved\":false"), "{reply}");
+    }
+
+    #[test]
+    fn stop_and_a_brain_error_are_reported_and_guide_keeps_its_mode() {
+        let (transport, mut brain) = mem_pair();
+        std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            assert!(!create.contains("\"draw\""), "{create}");
+            let created = json!({"session": "s_1", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            let error = json!({"code": "no_key", "message": "no model key"});
+            brain.send_text(encode(ev::ERROR, Some("s_1"), 1.0, 2, &error)).unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let mut options = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
+        options.mode = Mode::Guide;
+        let (mut host, _) = Host::connect_with(options, transport, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
+        assert_eq!(host.mode(), Mode::Guide);
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            events.extend(host.poll(Duration::from_millis(50)).unwrap());
+            if events.iter().any(|event| matches!(event, HostEvent::Error { code, .. } if code == "no_key")) {
+                break;
+            }
+        }
+        assert!(
+            events.iter().any(|event| matches!(event, HostEvent::Error { code, message } if code == "no_key" && message == "no model key")),
+            "{events:?}"
+        );
+        let stopped = host.stop().unwrap();
+        assert!(stopped.iter().any(|event| matches!(event, HostEvent::Stopped)), "{stopped:?}");
+        assert!(host.submit("again").unwrap_err().contains("stopped"));
+    }
+}

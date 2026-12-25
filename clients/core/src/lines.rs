@@ -90,6 +90,11 @@ pub enum Line {
     NoInput {
         verb: String,
     },
+    /// A place or a drawing. Shown on the overlay, never posted.
+    /// The raw line is kept so the overlay can read the coordinates.
+    Show {
+        line: String,
+    },
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -114,8 +119,42 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Show { .. } | Line::Wait { .. })
     }
+}
+
+/// Verbs the overlay draws. The brain sends the v1 ones even before `draw`.
+pub fn is_show_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "point_at"
+            | "el_point"
+            | "circle"
+            | "arrow"
+            | "highlight"
+            | "box"
+            | "rect"
+            | "rectangle"
+            | "ellipse"
+            | "oval"
+            | "line"
+            | "stroke"
+            | "polyline"
+            | "step"
+            | "badge"
+            | "label"
+            | "card"
+            | "callout"
+            | "text"
+            | "pen"
+            | "marker"
+            | "highlighter"
+            | "erase"
+            | "eraser"
+            | "answer"
+            | "clear"
+            | "ink"
+    ) || verb.starts_with("el_")
 }
 
 /// Arguments, separated by spaces or commas.
@@ -335,7 +374,10 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
-        "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
+        "inspect" | "say" | "done" | "note" | "task" => Line::NoInput { verb: verb.into() },
+        "point" if rest.starts_with(|c: char| c.is_ascii_digit() || c == '#') => Line::Show { line: line.into() },
+        "point" => Line::NoInput { verb: verb.into() },
+        other if is_show_verb(other) => Line::Show { line: line.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
     })
@@ -406,6 +448,10 @@ mod tests {
             Line::NoInput { verb: "say".into() }
         );
         assert_eq!(parse("drag 1 2 3 4").unwrap().point(), Some((1, 2)));
+        assert!(matches!(parse("circle 40 18 12").unwrap(), Line::Show { .. }));
+        assert!(matches!(parse("point 10 20 \"Go\"").unwrap(), Line::Show { .. }));
+        assert!(matches!(parse("point \"the button\"").unwrap(), Line::NoInput { .. }));
+        assert!(!parse("clear").unwrap().posts_input());
         assert_eq!(parse("hold Control").unwrap(), Line::Hold { key: "control".into() });
         assert_eq!(
             parse("hold mouse").unwrap(),
