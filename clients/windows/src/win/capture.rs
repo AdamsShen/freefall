@@ -262,8 +262,7 @@ impl WinCapture {
         let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
             .ok()
             .map(|_| session);
-        let supported =
-            GraphicsCaptureSession::IsSupported().map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0));
+        let supported = capture_supported();
         if let Some(why) = frame::capture_unavailable(session, supported) {
             return Err(why);
         }
@@ -342,6 +341,17 @@ impl WinCapture {
     }
 }
 
+/// `IsSupported` crashed on this machine when a later thread asked again
+/// after the thread that first asked had exited. Ask once per process.
+fn capture_supported() -> Result<bool, String> {
+    static SUPPORTED: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+    SUPPORTED
+        .get_or_init(|| {
+            GraphicsCaptureSession::IsSupported().map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0))
+        })
+        .clone()
+}
+
 fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let x1 = a[0].max(b[0]);
     let y1 = a[1].max(b[1]);
@@ -393,6 +403,8 @@ impl Capture for WinCapture {
             let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
             let hide = plan.hidden_after_grab(probe::password_manager_windows);
             black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+            let fields = probe::password_field_rects()?;
+            black_out(&mut img.data, img.width, img.height, 4, plan.region, &fields);
             return self.encode(img, None);
         };
         // Private mode: only the bound instance's own windows, each from its
@@ -446,10 +458,16 @@ impl Capture for WinCapture {
         let mut img = frame::composite(plan.region, &layers);
         let hide = plan.hidden_after_grab(probe::password_manager_windows);
         black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+        let fields = probe::password_field_rects()?;
+        black_out(&mut img.data, img.width, img.height, 4, plan.region, &fields);
         self.encode(img, Some(target))
     }
 
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         probe::password_manager_windows()
+    }
+
+    fn password_field_rects(&self) -> Result<Vec<[f64; 4]>, String> {
+        probe::password_field_rects()
     }
 }

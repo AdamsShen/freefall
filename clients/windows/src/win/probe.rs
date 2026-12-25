@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindowDisplayAffinity, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
@@ -118,6 +118,24 @@ pub fn class_name(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// The text control inside `top` that can take posted characters.
+/// Windows 11 Notepad ignores `WM_CHAR` on the frame, and reports no focus
+/// window while it is in the background, so keys have to go to this child.
+/// A password edit is left out.
+pub fn text_child(top: HWND) -> Option<HWND> {
+    let mut children: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `children`, which outlives the call.
+    let _ = unsafe { EnumChildWindows(Some(top), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize)) };
+    children.into_iter().find(|child| {
+        let class = class_name(*child);
+        let text = class == "Edit" || class.starts_with("RichEdit");
+        // SAFETY: a stale child reads as style 0 and is skipped by the class check.
+        let style = unsafe { GetWindowLongPtrW(*child, GWL_STYLE) } as u32;
+        let visible = unsafe { IsWindowVisible(*child) }.as_bool();
+        text && visible && style & 0x0020 == 0
+    })
+}
+
 /// A window's title (only read to list the windows `--private NAME`
 /// considered when none matched).
 pub fn title(raw: isize) -> String {
@@ -215,6 +233,139 @@ pub fn password_manager_windows() -> Vec<[f64; 4]> {
     let seen = std::cell::RefCell::new(std::collections::HashMap::new());
     let exe = |pid: u32| seen.borrow_mut().entry(pid).or_insert_with(|| image_path(pid)).clone();
     winlist::password_manager_rects(&raw_windows(), &exe, &title)
+}
+
+/// On-screen password fields, `[x, y, w, h]` in physical pixels.
+/// A failed UI Automation read is an error: the caller must not send the frame.
+pub fn password_field_rects() -> Result<Vec<[f64; 4]>, String> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_IsPasswordPropertyId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    // SAFETY: COM is initialized on this thread by win::init. The reads do not keep the elements.
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("password fields: {e}"))?;
+        let value = VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_BOOL,
+                    Anonymous: VARIANT_0_0_0 {
+                        boolVal: true.into(),
+                    },
+                    ..Default::default()
+                }),
+            },
+        };
+        let condition = uia
+            .CreatePropertyCondition(UIA_IsPasswordPropertyId, &value)
+            .map_err(|e| format!("password fields: {e}"))?;
+        let roots: Vec<_> = raw_windows()
+            .into_iter()
+            .filter(|window| window.visible && !window.cloaked && !window.iconic)
+            .map(|window| hwnd(window.hwnd))
+            .collect();
+        if roots.is_empty() {
+            let foreground = GetForegroundWindow();
+            if foreground.0.is_null() {
+                return Err("password fields: no window to check".into());
+            }
+        }
+        let mut rects = Vec::new();
+        for hwnd in roots {
+            let Ok(root) = uia.ElementFromHandle(hwnd) else {
+                continue;
+            };
+            let Ok(found) = root.FindAll(TreeScope_Descendants, &condition) else {
+                return Err("password fields: a window could not be checked".into());
+            };
+            let count = found.Length().map_err(|e| format!("password fields: {e}"))?;
+            for index in 0..count {
+                let element = found.GetElement(index).map_err(|e| format!("password fields: {e}"))?;
+                if element.CurrentIsOffscreen().map(|off| off.as_bool()).unwrap_or(true) {
+                    continue;
+                }
+                let rect = element
+                    .CurrentBoundingRectangle()
+                    .map_err(|e| format!("password fields: {e}"))?;
+                let width = (rect.right - rect.left) as f64;
+                let height = (rect.bottom - rect.top) as f64;
+                if width > 0.0 && height > 0.0 {
+                    rects.push([rect.left as f64, rect.top as f64, width, height]);
+                }
+            }
+        }
+        Ok(rects)
+    }
+}
+
+/// The display under the pointer, or 1 when the pointer cannot be read.
+pub fn display_under_pointer(displays: &[freefall_client_core::protocol::DisplayInfo]) -> u32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT::default();
+    // SAFETY: a plain read of the pointer position.
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return 1;
+    }
+    displays
+        .iter()
+        .find(|display| {
+            let x = point.x as f64;
+            let y = point.y as f64;
+            x >= display.origin[0]
+                && y >= display.origin[1]
+                && x < display.origin[0] + display.width_pt
+                && y < display.origin[1] + display.height_pt
+        })
+        .map(|display| display.id)
+        .unwrap_or(1)
+}
+
+/// True when the foreground window belongs to an elevated process.
+pub fn foreground_is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    // SAFETY: handles opened here are closed before return.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok();
+        let _ = CloseHandle(process);
+        if !opened {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut written = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut written,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
 }
 
 /// The real process probe for the frame guard.

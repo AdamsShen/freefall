@@ -6,7 +6,9 @@ pub mod capture;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod overlay;
 pub mod probe;
+pub mod voice;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;

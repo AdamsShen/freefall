@@ -70,9 +70,18 @@ pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
         } else {
             [0; 3]
         };
-        let h = probe::hwnd(winlist::first_window(&candidates, top.0 as isize));
+        let mut h = probe::hwnd(winlist::first_window(&candidates, top.0 as isize));
         if !owned_by(h, target) {
             return Err("off_target_window".into());
+        }
+        // The frame accepts the post and drops the character. Use the text
+        // child when the chosen window is not itself an edit control.
+        let class = probe::class_name(h);
+        if class != "Edit" && !class.starts_with("RichEdit")
+            && let Some(child) = probe::text_child(h).or_else(|| probe::text_child(top))
+            && owned_by(child, target)
+        {
+            h = child;
         }
         Ok(h)
     }
@@ -286,6 +295,16 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        for event in events {
+            if let PlannedEvent::Unicode { text } = event
+                && text.chars().count() > 1000
+            {
+                return Err(format!(
+                    "type of {} characters refused: this computer types at most 1000 characters in one type line. Nothing was typed.",
+                    text.chars().count()
+                ));
+            }
+        }
         match mode {
             Mode::Background => background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),

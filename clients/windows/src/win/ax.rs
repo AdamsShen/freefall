@@ -242,6 +242,14 @@ impl Accessibility for WinAx {
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        if let AxAction::Insert(text) = action
+            && text.chars().count() > 1000
+        {
+            return Err(format!(
+                "type of {} characters refused: this computer types at most 1000 characters in one type line. Nothing was typed.",
+                text.chars().count()
+            ));
+        }
         let start = probe::memo_start_time();
         let found = uia::locate(&self.last, element, &start, target)
             .ok_or("stale_target")?
