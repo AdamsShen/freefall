@@ -81,6 +81,53 @@ fn session_with(
     (c, brain, handles)
 }
 
+#[test]
+fn controller_generation_is_carried_by_voice_packets_after_restart() {
+    let (mut client, mut brain, _) = session(Mode::DryRun, false);
+
+    client.live_start_at(true, None, 42).unwrap();
+    brain.expect(ev::LIVE_START);
+    brain
+        .0
+        .send_binary(media::encode(media::MediaKind::VoiceOut, 1.0, 7, &[1, 0, 2, 0]))
+        .unwrap();
+    client.pump(Duration::from_millis(200)).unwrap();
+    let first = client.playback.take();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].generation, 42);
+    assert_eq!(first[0].pcm, [1, 0, 2, 0]);
+
+    client.live_stop_at(43).unwrap();
+    brain.expect(ev::LIVE_STOP);
+    client.live_start_at(true, None, 99).unwrap();
+    brain.expect(ev::LIVE_START);
+    brain
+        .0
+        .send_binary(media::encode(media::MediaKind::VoiceOut, 2.0, 8, &[3, 0, 4, 0]))
+        .unwrap();
+    client.pump(Duration::from_millis(200)).unwrap();
+    let restarted = client.playback.take();
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].generation, 99);
+    assert_eq!(restarted[0].pcm, [3, 0, 4, 0]);
+}
+
+#[test]
+fn local_overlay_actions_are_feedback_not_user_takeover() {
+    let (mut client, mut brain, _) = session(Mode::DryRun, false);
+    client.draw_event("cleared", &[], "user").unwrap();
+    let cleared = brain.expect(ev::DRAW_EVENT);
+    assert_eq!(cleared["kind"], json!("cleared"));
+    assert_eq!(cleared["ids"], json!([]));
+    assert_eq!(cleared["by"], json!("user"));
+
+    client.draw_event("paused", &[], "user").unwrap();
+    assert_eq!(brain.expect(ev::DRAW_EVENT)["kind"], json!("paused"));
+    client.draw_event("resumed", &[], "user").unwrap();
+    assert_eq!(brain.expect(ev::DRAW_EVENT)["kind"], json!("resumed"));
+    assert!(brain.idle());
+}
+
 fn command(brain: &mut Brain, c: &mut Client<MemTransport>, cmds: Value) -> Vec<Value> {
     brain.say("computer.commands", json!({ "cmds": cmds }));
     c.pump(T).unwrap();

@@ -12,6 +12,10 @@ pub mod brain;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use brain::{
+    ClockReport, InkDraw, InkShape, LiveActivity, LiveState, LiveTranscript, RoutinePlan, SafetyEvent, Speaker, TaskId,
+};
+
 pub const SESSION_PATH: &str = "/v1/session";
 pub const DEFAULT_BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 
@@ -429,9 +433,38 @@ pub struct AxQuery {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
-    pub task_id: Value,
+    pub task_id: TaskId,
     pub state: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<TaskNotes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<RoutinePlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<TaskOrigin>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum TaskNotes {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl TaskNotes {
+    pub fn lines(&self) -> Vec<&str> {
+        match self {
+            Self::One(text) => vec![text.as_str()],
+            Self::Many(lines) => lines.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskOrigin {
+    User,
+    Model,
 }
 
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
@@ -440,13 +473,18 @@ pub enum BrainEvent {
     SessionCreated(SessionCreated),
     Label(LabelUpdated),
     Commands(Commands),
+    SafetyStarted(SafetyEvent),
+    SafetyFinished(SafetyEvent),
     ConfirmRequest(ConfirmRequest),
     Say(Say),
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
-    /// Screen ink. The skeleton does not draw it; the app host reports it.
-    Ink(serde_json::Value),
+    ClockReport(ClockReport),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
+    Ink(InkDraw),
     Other(String),
 }
 
@@ -470,12 +508,18 @@ impl BrainEvent {
                 }
                 BrainEvent::Commands(batch)
             }
+            ev::SAFETY_STARTED => BrainEvent::SafetyStarted(data(&env)?),
+            ev::SAFETY_FINISHED => BrainEvent::SafetyFinished(data(&env)?),
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
-            ev::INK_DRAW => BrainEvent::Ink(env.data.clone()),
+            ev::CLOCK_REPORT => BrainEvent::ClockReport(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
+            ev::INK_DRAW => BrainEvent::Ink(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -532,7 +576,38 @@ mod tests {
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
         assert_eq!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
-            BrainEvent::Other("clock.report".into())
+            BrainEvent::ClockReport(ClockReport {
+                cmd_id: "c".into(),
+                obs: None,
+                net: None,
+                inf: None,
+                line: None,
+                disp: None,
+                app: None,
+                fb: None,
+            })
         );
+    }
+
+    #[test]
+    fn task_notes_and_live_events_are_typed() {
+        let task = BrainEvent::parse(
+            r#"{"type":"task.updated","data":{"task_id":7,"state":"active","title":"plan","notes":["one","two"],"origin":"user"}}"#,
+        )
+        .unwrap();
+        match task {
+            BrainEvent::TaskUpdated(task) => {
+                assert_eq!(task.task_id, TaskId::Int(7));
+                assert_eq!(task.notes.unwrap().lines(), vec!["one", "two"]);
+                assert_eq!(task.origin, Some(TaskOrigin::User));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            BrainEvent::parse(r#"{"type":"live.transcript","data":{"role":"agent","text":"working","final":false}}"#,)
+                .unwrap(),
+            BrainEvent::LiveTranscript(_)
+        ));
+        assert!(BrainEvent::parse(r#"{"type":"live.activity","data":{"who":"agent","active":"yes"}}"#,).is_err());
     }
 }

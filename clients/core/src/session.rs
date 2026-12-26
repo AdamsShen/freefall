@@ -16,6 +16,7 @@ use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
+use crate::playback::PlaybackGate;
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
@@ -214,8 +215,8 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Draw and point lines the overlay has not taken yet.
     pub shows: Vec<String>,
-    /// Agent speech, PCM16 24 kHz mono, not yet played.
-    pub voice: Vec<Vec<u8>>,
+    /// Bounded, ordered agent speech, PCM16 24 kHz mono, not yet played.
+    pub playback: PlaybackGate,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// A confirm the app has not answered. Only `ConfirmPolicy::Ask` holds one.
@@ -254,7 +255,7 @@ impl<T: Transport> Client<T> {
             refusals: Vec::new(),
             pending_confirm: None,
             shows: Vec::new(),
-            voice: Vec::new(),
+            playback: PlaybackGate::default(),
         }
     }
 
@@ -371,6 +372,12 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// A saved-history dry-run replay. The explicit flag keeps the brain from
+    /// turning it into a Memory entry or routine.
+    pub fn send_replay(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "replay": true }))
+    }
+
     /// One push-to-talk or Live chunk. PCM16, 24 kHz, mono.
     pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
         self.ids += 1;
@@ -388,6 +395,16 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn live_start_with(&mut self, speak: bool, provider: Option<&str>) -> Result<(), String> {
+        self.playback.begin_stream();
+        self.send_live_start(speak, provider)
+    }
+
+    pub fn live_start_at(&mut self, speak: bool, provider: Option<&str>, generation: u64) -> Result<(), String> {
+        self.playback.set_generation(generation);
+        self.send_live_start(speak, provider)
+    }
+
+    fn send_live_start(&mut self, speak: bool, provider: Option<&str>) -> Result<(), String> {
         let mut data = json!({ "speak": speak });
         if let Some(provider) = provider {
             data["provider"] = json!(provider);
@@ -396,7 +413,19 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn live_stop(&mut self) -> Result<(), String> {
+        self.playback.invalidate();
         self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    pub fn live_stop_at(&mut self, generation: u64) -> Result<(), String> {
+        self.playback.set_generation(generation);
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Report a local overlay action back to the brain. This is feedback only:
+    /// it never confirms a command or acts as user takeover.
+    pub fn draw_event(&mut self, kind: &str, ids: &[String], by: &str) -> Result<(), String> {
+        self.send(ev::DRAW_EVENT, &json!({ "kind": kind, "ids": ids, "by": by }))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -473,6 +502,10 @@ impl<T: Transport> Client<T> {
         Ok(true)
     }
 
+    pub fn invalidate_capture(&mut self) {
+        self.b.capture.invalidate();
+    }
+
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
@@ -521,8 +554,8 @@ impl<T: Transport> Client<T> {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(frame)) => {
-                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&frame) {
-                    self.voice.push(pcm.to_vec());
+                if let Ok((MediaKind::VoiceOut, _, media_seq, pcm)) = media::decode(&frame) {
+                    let _ = self.playback.push_current(media_seq, pcm);
                 }
                 return Ok(None);
             }
@@ -598,7 +631,20 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Ink(_) | BrainEvent::Other(_) => {}
+            BrainEvent::SafetyStarted(_)
+            | BrainEvent::SafetyFinished(_)
+            | BrainEvent::ClockReport(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::TaskUpdated(_)
+            | BrainEvent::Ink(_)
+            | BrainEvent::Other(_) => {}
+            BrainEvent::LiveState(state) if !state.on => {
+                self.playback.invalidate();
+            }
+            BrainEvent::LiveActivity(activity) if activity.interrupted == Some(true) => {
+                self.playback.invalidate();
+            }
+            BrainEvent::LiveState(_) | BrainEvent::LiveActivity(_) => {}
         }
         Ok(())
     }
@@ -618,8 +664,10 @@ impl<T: Transport> Client<T> {
         }
         let pending = self.pending_confirm.take().expect("checked");
         let approved = approved && !self.stopped;
-        self.log
-            .push(without_typed_text(&format!("confirm {:?}: {}", approved, pending.summary)));
+        self.log.push(without_typed_text(&format!(
+            "confirm {:?}: {}",
+            approved, pending.summary
+        )));
         self.send(
             ev::CONFIRM_REPLY,
             &ConfirmReply {
@@ -976,6 +1024,9 @@ impl<T: Transport> Client<T> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (self.task_active || !self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
+        if d != Decision::Ignore {
+            self.playback.invalidate();
+        }
         let scope = match d {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => NackScope::UserInput,

@@ -539,10 +539,25 @@ pub struct ClockReport {
 pub enum InkShape {
     Circle,
     Rect,
-    Arrow,
+    Box,
+    Highlight,
+    Ellipse,
     Line,
+    Arrow,
+    Stroke,
+    Step,
+    Label,
+    Card,
+    Pen,
+    Marker,
+    Erase,
+    Answer,
     Text,
     Clear,
+    Dismiss,
+    Move,
+    Pause,
+    Resume,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

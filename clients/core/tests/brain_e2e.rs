@@ -132,6 +132,137 @@ fn dry_run_demo_with_the_real_brain_posts_nothing() {
     assert!(h.posted.borrow().is_empty(), "dry-run posts nothing");
 }
 
+fn square_pcm_100ms() -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(4800);
+    for sample in 0..2400i32 {
+        let value: i16 = if (sample / 24) % 2 == 0 { 3000 } else { -3000 };
+        pcm.extend_from_slice(&value.to_le_bytes());
+    }
+    pcm
+}
+
+#[test]
+fn text_voice_and_fake_live_are_serial_on_one_session() {
+    use freefall_client_core::protocol::Speaker;
+
+    let Some(b) = brain() else { return };
+    let (backends, _h) = fakes::backends(None);
+    let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
+    let mut c = Client::new(ClientConfig::new("freefall-test/0.1"), t, backends);
+    c.start(Duration::from_secs(5)).unwrap();
+
+    // A text task first; Live runs on the same session it leaves behind.
+    run_demo(&mut c);
+
+    // Push to talk on the same session: the fake STT hears "search" and the
+    // scripted provider finishes the task before Live opens.
+    let results_before_voice = c.results.len();
+    c.capture_once().unwrap();
+    c.send_audio(&square_pcm_100ms()).unwrap();
+    c.end_audio(400.0, 300.0).unwrap();
+    let voice_deadline = Instant::now() + Duration::from_secs(15);
+    let mut voice_task_done = false;
+    while Instant::now() < voice_deadline && !voice_task_done {
+        if let Some(BrainEvent::TaskUpdated(task)) = c.pump(Duration::from_millis(100)).unwrap()
+            && task.state == "done"
+        {
+            voice_task_done = true;
+        }
+    }
+    assert!(voice_task_done, "the push-to-talk task did not finish");
+    assert!(
+        c.results.len() > results_before_voice,
+        "the push-to-talk task produced no new command results"
+    );
+
+    c.live_start_at(true, Some("fake:live"), 42).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut live_on = false;
+    while Instant::now() < deadline && !live_on {
+        match c.pump(Duration::from_millis(100)).unwrap() {
+            Some(BrainEvent::LiveState(state)) if state.on => {
+                assert_eq!(state.provider.as_deref(), Some("fake:live"));
+                assert_eq!(state.audio_rate, Some(24_000));
+                live_on = true;
+            }
+            Some(BrainEvent::LiveState(state)) if state.error.is_some() => {
+                panic!("live start failed: {:?}", state.error);
+            }
+            _ => {}
+        }
+    }
+    assert!(live_on, "live.state on=true did not arrive");
+
+    // 100 ms of voiced PCM16, then enough silence for the fake backend's VAD.
+    c.send_audio(&square_pcm_100ms()).unwrap();
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(60));
+        c.send_audio(&vec![0u8; 4800]).unwrap();
+    }
+
+    let mut user_started = false;
+    let mut user_ended = false;
+    let mut user_final = false;
+    let mut agent_final = false;
+    let mut voice_packets = 0usize;
+    while Instant::now() < deadline && !(user_final && agent_final && voice_packets > 0) {
+        if let Some(event) = c.pump(Duration::from_millis(100)).unwrap() {
+            match event {
+                BrainEvent::LiveActivity(activity) if activity.who == Speaker::User => {
+                    if activity.active {
+                        user_started = true;
+                    } else {
+                        user_ended = true;
+                    }
+                }
+                BrainEvent::LiveTranscript(transcript) => {
+                    if transcript.role == Speaker::User
+                        && transcript.is_final == Some(true)
+                        && transcript.text.contains("(utterance 1)")
+                    {
+                        user_final = true;
+                    }
+                    if transcript.role == Speaker::Agent
+                        && transcript.is_final == Some(true)
+                        && transcript.text.contains("ok")
+                    {
+                        agent_final = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        voice_packets += c
+            .playback
+            .take()
+            .iter()
+            .filter(|packet| packet.generation == 42)
+            .count();
+    }
+    assert!(user_started, "user activity start was not reported");
+    assert!(user_ended, "user activity end was not reported");
+    assert!(user_final, "the user transcript was not reported as final");
+    assert!(agent_final, "the agent reply was not finalized");
+    assert!(voice_packets > 0, "no voice packet for generation 42 arrived");
+
+    c.live_stop_at(43).unwrap();
+    let mut live_off = false;
+    let stop_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < stop_deadline && !live_off {
+        if let Some(BrainEvent::LiveState(state)) = c.pump(Duration::from_millis(100)).unwrap()
+            && !state.on
+        {
+            live_off = true;
+        }
+    }
+    assert!(live_off, "live.state on=false did not arrive after live.stop");
+    assert!(c.playback.take().is_empty(), "stop must clear the playback queue");
+    for _ in 0..3 {
+        let _ = c.pump(Duration::from_millis(50)).unwrap();
+    }
+    assert!(c.playback.take().is_empty(), "no voice after the stop");
+}
+
 #[test]
 fn runner_distinguishes_a_connection_check_from_an_unfinished_request() {
     use freefall_client_core::runner::{Args, parse_args, run};

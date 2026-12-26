@@ -8,8 +8,12 @@ use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::disclosure;
+use crate::playback::VoicePacket;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
-use crate::protocol::{BrainEvent, Mode, SessionCreated};
+use crate::protocol::{
+    BrainEvent, ClockReport, Commands, InkDraw, LiveActivity, LiveState, LiveTranscript, Mode, SafetyEvent,
+    SessionCreated, TaskId, TaskNotes, TaskOrigin,
+};
 use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
@@ -17,18 +21,55 @@ use crate::transport::{Transport, WsTransport};
 /// What the window shows. Typed text is not included.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEvent {
-    Connected { session: String, brain: String, disclosure: String },
+    Connected {
+        session: String,
+        brain: String,
+        disclosure: String,
+    },
     Label(String),
     Say(String),
-    Task { state: String, title: String },
-    Confirm { id: String, summary: String, countdown_s: f64 },
-    Point { shape: String, x: Option<f64>, y: Option<f64> },
+    Task {
+        task_id: TaskId,
+        state: String,
+        title: String,
+        notes: Vec<String>,
+        origin: Option<TaskOrigin>,
+    },
+    Commands(Commands),
+    CommandResult(crate::protocol::CommandResult),
+    SafetyStarted(SafetyEvent),
+    SafetyFinished(SafetyEvent),
+    Clock(ClockReport),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
+    Confirm {
+        id: String,
+        cmd_id: Option<String>,
+        summary: String,
+        countdown_s: f64,
+    },
+    Ink(InkDraw),
+    Point {
+        shape: String,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
     /// A draw or point line, in frame pixels.
     Show(String),
     /// Agent speech waiting to be played.
     Voice(Vec<u8>),
-    Error { code: String, message: String },
-    Command { id: String, ok: bool, error: Option<String> },
+    /// Agent speech with a local playback generation and provider media sequence.
+    VoicePacket(VoicePacket),
+    Error {
+        code: String,
+        message: String,
+    },
+    Command {
+        id: String,
+        ok: bool,
+        error: Option<String>,
+    },
     Stopped,
     Log(String),
 }
@@ -84,7 +125,11 @@ pub struct Host<T: Transport> {
 
 impl Host<WsTransport> {
     /// Connect to the brain and open a session. Sends no frame.
-    pub fn connect(options: HostOptions, backends: Backends, monitor: UserMonitor) -> Result<(Self, Vec<HostEvent>), String> {
+    pub fn connect(
+        options: HostOptions,
+        backends: Backends,
+        monitor: UserMonitor,
+    ) -> Result<(Self, Vec<HostEvent>), String> {
         let transport = WsTransport::connect(&options.brain, Duration::from_secs(5))?;
         Self::connect_with(options, transport, backends, monitor)
     }
@@ -162,6 +207,19 @@ impl<T: Transport> Host<T> {
 
     /// Capture once, then send the request. A blank request sends nothing.
     pub fn submit(&mut self, text: &str) -> Result<Vec<HostEvent>, String> {
+        self.submit_inner(text, false)
+    }
+
+    /// Re-run a safe saved title in Dry-run only. The explicit `replay` flag
+    /// is sent on the wire; a connected non-Dry-run session refuses locally.
+    pub fn submit_replay(&mut self, text: &str) -> Result<Vec<HostEvent>, String> {
+        if self.options.mode != Mode::DryRun {
+            return Err("history replay is only allowed on a Dry-run session".into());
+        }
+        self.submit_inner(text, true)
+    }
+
+    fn submit_inner(&mut self, text: &str, replay: bool) -> Result<Vec<HostEvent>, String> {
         if text.trim().is_empty() {
             return Err("the request is empty".into());
         }
@@ -172,7 +230,11 @@ impl<T: Transport> Host<T> {
             return Err("a task is already running".into());
         }
         self.client.capture_once()?;
-        self.client.send_text(text.trim())?;
+        if replay {
+            self.client.send_replay(text.trim())?;
+        } else {
+            self.client.send_text(text.trim())?;
+        }
         self.task_open = true;
         self.last_frame = Instant::now();
         Ok(self.drain_local())
@@ -202,6 +264,13 @@ impl<T: Transport> Host<T> {
         self.client.reply_confirm(confirm_id, approved)
     }
 
+    /// Capture the context frame for a push-to-talk utterance. No audio is sent.
+    pub fn capture_once(&mut self) -> Result<Vec<HostEvent>, String> {
+        self.client.capture_once()?;
+        self.last_frame = Instant::now();
+        Ok(self.drain_local())
+    }
+
     pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
         self.client.send_audio(pcm)
     }
@@ -218,8 +287,24 @@ impl<T: Transport> Host<T> {
         self.client.live_start_with(speak, provider)
     }
 
+    pub fn live_start_at(&mut self, speak: bool, provider: Option<&str>, generation: u64) -> Result<(), String> {
+        self.client.live_start_at(speak, provider, generation)
+    }
+
     pub fn live_stop(&mut self) -> Result<(), String> {
         self.client.live_stop()
+    }
+
+    pub fn live_stop_at(&mut self, generation: u64) -> Result<(), String> {
+        self.client.live_stop_at(generation)
+    }
+
+    pub fn draw_event(&mut self, kind: &str, ids: &[String], by: &str) -> Result<(), String> {
+        self.client.draw_event(kind, ids, by)
+    }
+
+    pub fn invalidate_capture(&mut self) {
+        self.client.invalidate_capture();
     }
 
     /// Stop the open task the way Esc twice does. The session stays stopped.
@@ -247,13 +332,32 @@ impl<T: Transport> Host<T> {
                 if matches!(task.state.as_str(), "done" | "stopped") {
                     self.task_open = false;
                 }
+                let notes = task
+                    .notes
+                    .as_ref()
+                    .map(TaskNotes::lines)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
                 vec![HostEvent::Task {
+                    task_id: task.task_id,
                     state: task.state,
                     title: task.title,
+                    notes,
+                    origin: task.origin,
                 }]
             }
+            BrainEvent::Commands(commands) => vec![HostEvent::Commands(commands)],
+            BrainEvent::SafetyStarted(event) => vec![HostEvent::SafetyStarted(event)],
+            BrainEvent::SafetyFinished(event) => vec![HostEvent::SafetyFinished(event)],
+            BrainEvent::ClockReport(report) => vec![HostEvent::Clock(report)],
+            BrainEvent::LiveState(state) => vec![HostEvent::LiveState(state)],
+            BrainEvent::LiveTranscript(transcript) => vec![HostEvent::LiveTranscript(transcript)],
+            BrainEvent::LiveActivity(activity) => vec![HostEvent::LiveActivity(activity)],
             BrainEvent::ConfirmRequest(request) => vec![HostEvent::Confirm {
                 id: request.confirm_id,
+                cmd_id: request.cmd_id,
                 summary: request.summary,
                 countdown_s: request.countdown_s,
             }],
@@ -261,24 +365,22 @@ impl<T: Transport> Host<T> {
                 code: error.code,
                 message: error.message,
             }],
-            BrainEvent::Ink(data) => vec![HostEvent::Point {
-                shape: data
-                    .get("shape")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("ink")
-                    .to_string(),
-                x: data.pointer("/params/x").and_then(|v| v.as_f64()),
-                y: data.pointer("/params/y").and_then(|v| v.as_f64()),
-            }],
-            BrainEvent::SessionCreated(_) | BrainEvent::Commands(_) | BrainEvent::AxQuery(_) | BrainEvent::Other(_) => {
-                Vec::new()
-            }
+            BrainEvent::Ink(draw) => vec![
+                HostEvent::Point {
+                    shape: format!("{:?}", draw.shape).to_ascii_lowercase(),
+                    x: draw.params.get("x").and_then(serde_json::Value::as_f64),
+                    y: draw.params.get("y").and_then(serde_json::Value::as_f64),
+                },
+                HostEvent::Ink(draw),
+            ],
+            BrainEvent::SessionCreated(_) | BrainEvent::AxQuery(_) | BrainEvent::Other(_) => Vec::new(),
         }
     }
 
     fn drain_local(&mut self) -> Vec<HostEvent> {
         let mut events = Vec::new();
         for result in self.client.results.iter().skip(self.seen_results) {
+            events.push(HostEvent::CommandResult(result.clone()));
             events.push(HostEvent::Command {
                 id: result.cmd_id.clone(),
                 ok: result.ok,
@@ -293,8 +395,8 @@ impl<T: Transport> Host<T> {
         for line in self.client.shows.drain(..) {
             events.push(HostEvent::Show(line));
         }
-        for pcm in self.client.voice.drain(..) {
-            events.push(HostEvent::Voice(pcm));
+        for packet in self.client.playback.take() {
+            events.push(HostEvent::VoicePacket(packet));
         }
         events
     }
@@ -333,6 +435,49 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("name the app"), "{err}");
+    }
+
+    #[test]
+    fn replay_marks_the_wire_request_and_is_refused_outside_dry_run() {
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            let created = json!({"session": "s_replay", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_replay"), 0.0, 1, &created))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(Some(Incoming::Text(text))) = brain.recv(Duration::from_millis(200))
+                    && text.contains(ev::INPUT_TEXT_APPEND)
+                {
+                    return Some(text);
+                }
+            }
+            None
+        });
+        let mut options = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
+        options.mode = Mode::DryRun;
+        let (mut host, _) =
+            Host::connect_with(options, transport, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
+        host.submit_replay("show settings").unwrap();
+        let input = brain_side.join().unwrap().expect("input.text.append");
+        assert!(input.contains("\"replay\":true"), "{input}");
+        assert!(input.contains("show settings"), "{input}");
+
+        let (transport, mut brain) = mem_pair();
+        std::thread::spawn(move || {
+            let _ = brain.recv(Duration::from_secs(5));
+            let created = json!({"session": "s_guide", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            let _ = brain.send_text(encode(ev::SESSION_CREATED, Some("s_guide"), 0.0, 1, &created));
+        });
+        let mut options = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
+        options.mode = Mode::Guide;
+        let (mut host, _) =
+            Host::connect_with(options, transport, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
+        assert!(host.submit_replay("show settings").unwrap_err().contains("Dry-run"));
     }
 
     #[test]
@@ -392,17 +537,29 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             events.extend(host.poll(Duration::from_millis(50)).unwrap());
-            if events.iter().any(|e| matches!(e, HostEvent::Task { state, .. } if state == "done")) {
+            if events
+                .iter()
+                .any(|e| matches!(e, HostEvent::Task { state, .. } if state == "done"))
+            {
                 break;
             }
         }
-        assert!(events.iter().any(|e| matches!(e, HostEvent::Say(text) if text == "planned scroll")), "{events:?}");
         assert!(
-            events.iter().any(|e| matches!(e, HostEvent::Confirm { id, summary, .. } if id == "k_1" && summary == "Delete the file")),
+            events
+                .iter()
+                .any(|e| matches!(e, HostEvent::Say(text) if text == "planned scroll")),
             "{events:?}"
         );
         assert!(
-            events.iter().any(|e| matches!(e, HostEvent::Task { state, title } if state == "done" && title == "scroll")),
+            events.iter().any(
+                |e| matches!(e, HostEvent::Confirm { id, summary, .. } if id == "k_1" && summary == "Delete the file")
+            ),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HostEvent::Task { state, title, .. } if state == "done" && title == "scroll")),
             "{events:?}"
         );
         host.reply_confirm("k_1", false).unwrap();
@@ -428,13 +585,17 @@ mod tests {
         });
         let mut options = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
         options.mode = Mode::Guide;
-        let (mut host, _) = Host::connect_with(options, transport, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
+        let (mut host, _) =
+            Host::connect_with(options, transport, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
         assert_eq!(host.mode(), Mode::Guide);
         let mut events = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             events.extend(host.poll(Duration::from_millis(50)).unwrap());
-            if events.iter().any(|event| matches!(event, HostEvent::Error { code, .. } if code == "no_key")) {
+            if events
+                .iter()
+                .any(|event| matches!(event, HostEvent::Error { code, .. } if code == "no_key"))
+            {
                 break;
             }
         }
@@ -443,7 +604,10 @@ mod tests {
             "{events:?}"
         );
         let stopped = host.stop().unwrap();
-        assert!(stopped.iter().any(|event| matches!(event, HostEvent::Stopped)), "{stopped:?}");
+        assert!(
+            stopped.iter().any(|event| matches!(event, HostEvent::Stopped)),
+            "{stopped:?}"
+        );
         assert!(host.submit("again").unwrap_err().contains("stopped"));
     }
 }
