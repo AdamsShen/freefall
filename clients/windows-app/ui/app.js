@@ -4,6 +4,7 @@ const i18n = window.FreefallI18n.createI18n({
   navigator: window.navigator,
   fallbackLanguage: "zh-CN",
 });
+const liveSettings = window.FreefallLiveSettings;
 
 const byId = (id) => document.getElementById(id);
 const paneButtons = [...document.querySelectorAll(".nav-item[data-pane]")];
@@ -18,7 +19,6 @@ const SIDEBAR_MAX_WIDTH = 320;
 const SIDEBAR_COMPACT_WIDTH = 150;
 const paneMeta = {
   home: ["pane.work", "pane.home"],
-  live: ["pane.work", "pane.live"],
   voice: ["pane.work", "pane.voice"],
   teaching: ["pane.work", "pane.teaching"],
   history: ["pane.records", "pane.history"],
@@ -35,9 +35,10 @@ const buttons = {
   quit: byId("quit"),
   historyRefresh: byId("history-refresh"),
   historySearch: byId("history-search"),
-  liveStart: byId("live-start"),
+  liveOverlay: byId("live-overlay-toggle"),
   liveConsent: byId("live-consent"),
   liveStop: byId("live-stop"),
+  sessionMode: byId("session-mode"),
   speechEnabled: byId("speech-enabled"),
   speechVoice: byId("speech-voice"),
   speechEngine: byId("speech-engine"),
@@ -47,6 +48,7 @@ const buttons = {
   speechKeyClear: byId("speech-key-clear"),
   speechTest: byId("speech-test"),
   speechStop: byId("speech-stop"),
+  liveProviderSelect: byId("live-provider-select"),
   sessionConnect: byId("session-connect"),
   taskSubmit: byId("task-submit"),
   confirmApprove: byId("confirm-approve"),
@@ -66,9 +68,30 @@ const buttons = {
   magpieDetect: byId("magpie-detect"),
   magpieApply: byId("magpie-apply"),
 };
+const liveKeyViews = {
+  gemini_live: {
+    input: byId("live-key-gemini"),
+    save: byId("live-key-save-gemini"),
+    clear: byId("live-key-clear-gemini"),
+    state: byId("live-key-state-gemini"),
+  },
+  openai_realtime: {
+    input: byId("live-key-openai"),
+    save: byId("live-key-save-openai"),
+    clear: byId("live-key-clear-openai"),
+    state: byId("live-key-state-openai"),
+  },
+  qwen_omni: {
+    input: byId("live-key-qwen"),
+    save: byId("live-key-save-qwen"),
+    clear: byId("live-key-clear-qwen"),
+    state: byId("live-key-state-qwen"),
+  },
+};
 
 let snapshot;
 let busy = false;
+let appliedSessionMode = "dry-run";
 let pendingBackendSnapshot;
 let historyLoaded = false;
 let historyRecords = [];
@@ -78,6 +101,16 @@ let historyEventTimer;
 let selectedHistoryId;
 let magpieModels = [];
 let magpieStatus = { kind: "idle" };
+let liveProvider = "gemini_live";
+let liveProviderState = "checking";
+let liveKeyLoadState = "checking";
+let liveKeyConfigured = {
+  gemini_live: false,
+  openai_realtime: false,
+  qwen_omni: false,
+};
+let liveProviderNotice = null;
+let liveKeyNotice = null;
 const backendEvents = { mode: "starting", lastKind: null, error: null };
 
 const clockParts = [
@@ -125,6 +158,17 @@ const speechStatusKeys = {
   ready: "speech.status.ready",
   speaking: "speech.status.speaking",
   error: "speech.status.error",
+};
+const liveProviderKeys = {
+  gemini_live: "liveSetup.provider.gemini",
+  openai_realtime: "liveSetup.provider.openai",
+  qwen_omni: "liveSetup.provider.qwen",
+};
+const liveKeyStatusKeys = {
+  checking: "liveSetup.status.checking",
+  configured: "liveSetup.status.configured",
+  missing: "liveSetup.status.notConfigured",
+  unavailable: "liveSetup.status.unavailable",
 };
 
 function translated(key, fallback = key) {
@@ -502,16 +546,14 @@ function renderLive(live) {
   byId("live-generation").textContent = i18n.t("live.generation", { generation: live.generation });
   byId("live-audio-status").textContent = audioStatusLabel(snapshot.audioStatus);
   byId("live-error").textContent = live.error ?? "";
+  const liveDesired = ["awaiting_consent", "starting", "on", "silent_observing", "interrupted"].includes(
+    live.phase,
+  );
+  buttons.liveOverlay.checked = liveDesired;
+  if (liveDesired) byId("live-details").open = true;
   buttons.liveConsent.hidden = live.phase !== "awaiting_consent";
-  buttons.liveStart.disabled =
-    busy || ["starting", "on", "silent_observing", "interrupted", "stopping"].includes(live.phase);
+  buttons.liveOverlay.disabled = busy || live.phase === "stopping";
   buttons.liveStop.disabled = busy || ["off", "failed"].includes(live.phase);
-  buttons.liveStart.textContent =
-    live.phase === "starting"
-      ? i18n.t("live.starting")
-      : ["on", "silent_observing", "interrupted"].includes(live.phase)
-        ? i18n.t("live.conversing")
-        : i18n.t("live.start");
   buttons.liveStop.textContent =
     live.phase === "stopping" ? i18n.t("live.stopping") : i18n.t("live.stop");
 
@@ -597,6 +639,95 @@ function renderSpeech(speech) {
   buttons.speechRate.disabled = busy;
 }
 
+function normalizeLiveProvider(value) {
+  return liveSettings.normalizeProvider(value);
+}
+
+function liveProviderLabel(provider = liveProvider) {
+  return i18n.t(liveProviderKeys[provider] ?? liveProviderKeys.gemini_live);
+}
+
+function normalizeLiveKeyStatuses(value) {
+  return liveSettings.normalizeStatuses(value);
+}
+
+function renderLiveNotice(element, notice) {
+  element.hidden = !notice;
+  if (!notice) {
+    element.textContent = "";
+    element.className = "result";
+    return;
+  }
+  element.textContent = i18n.t(notice.key, notice.values ?? {});
+  element.className = `result ${notice.tone}`;
+}
+
+function renderLiveSetup() {
+  buttons.liveProviderSelect.value = liveProvider;
+  const providerReady = liveProviderState === "ready";
+  buttons.liveProviderSelect.disabled = busy || !providerReady;
+  byId("live-provider-current").textContent =
+    liveProviderState === "checking"
+      ? i18n.t("liveSetup.provider.checking")
+      : providerReady
+        ? i18n.t("liveSetup.provider.current", { provider: liveProviderLabel() })
+        : i18n.t("liveSetup.provider.unavailable");
+  renderLiveNotice(byId("live-provider-result"), liveProviderNotice);
+
+  const keyReady = liveKeyLoadState === "ready";
+  for (const provider of Object.keys(liveKeyViews)) {
+    const view = liveKeyViews[provider];
+    const configured = liveKeyConfigured[provider];
+    const status = !keyReady
+      ? liveKeyLoadState
+      : configured
+        ? "configured"
+        : "missing";
+    view.state.textContent = i18n.t(liveKeyStatusKeys[status] ?? liveKeyStatusKeys.unavailable);
+    view.state.classList.remove("ready", "bad");
+    if (keyReady && configured) view.state.classList.add("ready");
+    if (!keyReady && liveKeyLoadState === "unavailable") view.state.classList.add("bad");
+    view.input.disabled = busy || !keyReady;
+    view.save.disabled = busy || !keyReady;
+    view.clear.disabled = busy || !keyReady || !configured;
+  }
+  renderLiveNotice(byId("live-key-result"), liveKeyNotice);
+}
+
+function liveKeyErrorKey(error, kind = "save") {
+  const message = String(error ?? "").toLowerCase();
+  if (message.includes("cannot be empty")) return "liveSetup.key.enter";
+  if (message.includes("format is invalid") || message.includes("invalid")) {
+    return "liveSetup.error.invalid";
+  }
+  return kind === "clear" ? "liveSetup.error.clear" : "liveSetup.error.generic";
+}
+
+async function refreshLiveProviderSettings() {
+  const providerRequest = invoke("live_provider_get")
+    .then((value) => {
+      const next = normalizeLiveProvider(value);
+      if (!next) throw new Error("invalid live provider");
+      liveProvider = next;
+      liveProviderState = "ready";
+    })
+    .catch(() => {
+      liveProviderState = "unavailable";
+    });
+  const keyRequest = invoke("live_key_status")
+    .then((value) => {
+      const next = normalizeLiveKeyStatuses(value);
+      if (!next) throw new Error("invalid live key status");
+      liveKeyConfigured = next;
+      liveKeyLoadState = "ready";
+    })
+    .catch(() => {
+      liveKeyLoadState = "unavailable";
+    });
+  await Promise.allSettled([providerRequest, keyRequest]);
+  renderLiveSetup();
+}
+
 function renderTeaching(teaching) {
   const current = teaching ?? { active: false, step: null, position: 0, total: 0 };
   byId("teaching-status").textContent = current.active
@@ -670,6 +801,7 @@ function refreshLocalizedInterface() {
   renderLanguageSetting();
   renderMagpieModels(buttons.magpieModel.value);
   renderMagpieStatus();
+  renderLiveSetup();
   refreshHistoryForLanguage();
   if (snapshot) render(snapshot);
 }
@@ -808,6 +940,7 @@ function render(next) {
   }
   renderLive(next.live);
   renderSpeech(next.speech);
+  renderLiveSetup();
   renderTeaching(next.teaching);
   updateConnectionHint();
   byId("overlay-card").hidden = !next.features?.richOverlay;
@@ -838,8 +971,6 @@ function render(next) {
   );
   buttons.taskSubmit.disabled =
     busy || !next.connected || !next.consented || !byId("task-text").value.trim();
-  buttons.liveStart.disabled =
-    buttons.liveStart.disabled || !next.connected;
   const confirmation = next.pendingConfirm;
   byId("confirm-card").hidden = !confirmation;
   if (confirmation) {
@@ -901,7 +1032,71 @@ buttons.historySearch.addEventListener("input", (event) => {
   clearTimeout(historySearchTimer);
   historySearchTimer = setTimeout(() => refreshHistory(event.target.value), 180);
 });
-buttons.liveStart.addEventListener("click", () => action(i18n.t("live.start"), "live_start"));
+function connectionSettings() {
+  return {
+    url: byId("brain-url").value.trim(),
+    mode: buttons.sessionMode.value,
+    private: byId("private-target").value.trim() || null,
+  };
+}
+
+async function connectFromControls() {
+  const settings = connectionSettings();
+  await invoke("connect_session", settings);
+  appliedSessionMode = settings.mode;
+}
+
+function showSessionError(error) {
+  byId("session-error").hidden = false;
+  byId("session-error").textContent = String(error);
+}
+
+async function setLiveEnabled(enabled) {
+  let failure = null;
+  busy = true;
+  render(snapshot);
+  try {
+    if (enabled) {
+      if (!snapshot?.connected) await connectFromControls();
+      render(await invoke("live_start"));
+    } else {
+      render(await invoke("live_stop"));
+    }
+  } catch (error) {
+    failure = error;
+  } finally {
+    finishBusy();
+  }
+  if (failure) {
+    byId("live-error").textContent = String(failure);
+  }
+}
+
+async function changeSessionMode() {
+  updateConnectionHint();
+  if (!snapshot?.connected) {
+    render(snapshot);
+    return;
+  }
+  const requestedMode = buttons.sessionMode.value;
+  let failure = null;
+  busy = true;
+  render(snapshot);
+  try {
+    await connectFromControls();
+  } catch (error) {
+    failure = error;
+    buttons.sessionMode.value = appliedSessionMode;
+  } finally {
+    finishBusy();
+  }
+  if (failure) showSessionError(failure);
+  else if (requestedMode === "background") byId("session-error").hidden = true;
+}
+
+buttons.liveOverlay.addEventListener("change", () =>
+  setLiveEnabled(buttons.liveOverlay.checked),
+);
 buttons.liveConsent.addEventListener("click", () => action(i18n.t("live.consent"), "live_consent"));
 buttons.liveStop.addEventListener("click", () => action(i18n.t("live.stop"), "live_stop"));
 async function saveSpeechSettings() {
@@ -970,6 +1165,101 @@ async function clearSpeechApiKey() {
   }
 }
 
+async function selectLiveProvider() {
+  const requested = normalizeLiveProvider(buttons.liveProviderSelect.value);
+  if (!requested || requested === liveProvider) {
+    renderLiveSetup();
+    return;
+  }
+  const previous = liveProvider;
+  liveProviderNotice = null;
+  busy = true;
+  render(snapshot);
+  try {
+    const selected = await invoke("select_live_provider", { provider: requested });
+    liveProvider = normalizeLiveProvider(selected) ?? requested;
+    liveProviderState = "ready";
+    liveProviderNotice = {
+      key: "liveSetup.provider.saved",
+      values: { provider: liveProviderLabel() },
+      tone: "ok",
+    };
+  } catch {
+    liveProvider = previous;
+    liveProviderNotice = { key: "liveSetup.provider.error", tone: "bad" };
+  } finally {
+    finishBusy();
+  }
+}
+
+async function saveLiveKey(provider) {
+  const view = liveKeyViews[provider];
+  if (!view) return;
+  const label = liveProviderLabel(provider);
+  const apiKey = view.input.value;
+  view.input.value = "";
+  liveKeyNotice = null;
+  if (!apiKey.trim()) {
+    liveKeyNotice = {
+      key: "liveSetup.key.enter",
+      values: { provider: label },
+      tone: "bad",
+    };
+    renderLiveSetup();
+    return;
+  }
+  const previous = liveKeyConfigured[provider];
+  busy = true;
+  render(snapshot);
+  try {
+    await invoke("save_live_key", { provider, apiKey });
+    liveKeyConfigured = liveSettings.updateKeyConfigured(liveKeyConfigured, provider, true);
+    liveKeyLoadState = "ready";
+    liveKeyNotice = {
+      key: "liveSetup.key.saved",
+      values: { provider: label },
+      tone: "ok",
+    };
+  } catch (error) {
+    liveKeyConfigured = liveSettings.updateKeyConfigured(liveKeyConfigured, provider, previous);
+    liveKeyNotice = {
+      key: liveKeyErrorKey(error),
+      values: { provider: label },
+      tone: "bad",
+    };
+  } finally {
+    finishBusy();
+  }
+}
+
+async function clearLiveKey(provider) {
+  const view = liveKeyViews[provider];
+  if (!view) return;
+  const label = liveProviderLabel(provider);
+  const previous = liveKeyConfigured[provider];
+  liveKeyNotice = null;
+  busy = true;
+  render(snapshot);
+  try {
+    await invoke("clear_live_key", { provider });
+    liveKeyConfigured = liveSettings.updateKeyConfigured(liveKeyConfigured, provider, false);
+    liveKeyNotice = {
+      key: "liveSetup.key.cleared",
+      values: { provider: label },
+      tone: "ok",
+    };
+  } catch {
+    liveKeyConfigured = liveSettings.updateKeyConfigured(liveKeyConfigured, provider, previous);
+    liveKeyNotice = {
+      key: "liveSetup.error.clear",
+      values: { provider: label },
+      tone: "bad",
+    };
+  } finally {
+    finishBusy();
+  }
+}
+
 buttons.speechEnabled.addEventListener("change", saveSpeechSettings);
 buttons.speechEngine.addEventListener("change", saveSpeechSettings);
 buttons.speechVoice.addEventListener("change", saveSpeechSettings);
@@ -979,32 +1269,31 @@ buttons.speechRate.addEventListener("input", () => {
 buttons.speechRate.addEventListener("change", saveSpeechSettings);
 buttons.speechKeySave.addEventListener("click", saveSpeechApiKey);
 buttons.speechKeyClear.addEventListener("click", clearSpeechApiKey);
+buttons.liveProviderSelect.addEventListener("change", selectLiveProvider);
+for (const [provider, view] of Object.entries(liveKeyViews)) {
+  view.save.addEventListener("click", () => saveLiveKey(provider));
+  view.clear.addEventListener("click", () => clearLiveKey(provider));
+}
 buttons.speechTest.addEventListener("click", () =>
   speechAction(i18n.t("speech.test"), "speech_test"),
 );
 buttons.speechStop.addEventListener("click", () =>
   speechAction(i18n.t("speech.stop"), "speech_stop"),
 );
-byId("session-mode").addEventListener("change", () => {
-  updateConnectionHint();
-  if (snapshot) render(snapshot);
-});
+buttons.sessionMode.addEventListener("change", () => changeSessionMode());
 byId("brain-url").addEventListener("input", updateConnectionHint);
 buttons.sessionConnect.addEventListener("click", async () => {
+  let failure = null;
   busy = true;
   render(snapshot);
   try {
-    await invoke("connect_session", {
-      url: byId("brain-url").value.trim(),
-      mode: byId("session-mode").value,
-      private: byId("private-target").value.trim() || null,
-    });
+    await connectFromControls();
   } catch (error) {
-    byId("session-error").hidden = false;
-    byId("session-error").textContent = String(error);
+    failure = error;
   } finally {
     finishBusy();
   }
+  if (failure) showSessionError(failure);
 });
 buttons.taskSubmit.addEventListener("click", async () => {
   const input = byId("task-text");
@@ -1353,6 +1642,7 @@ async function start() {
     backendEvents.error = String(error);
   }
   await refresh();
+  await refreshLiveProviderSettings();
   await invoke("poc_report", {
     name: "ui_ready",
     passed: true,

@@ -28,10 +28,6 @@
               <span class="nav-icon" aria-hidden="true">⌂</span>
               <span><strong data-i18n="nav.home.title">主页</strong><small data-i18n="nav.home.description">授权、连接与任务</small></span>
             </button>
-            <button class="nav-item" type="button" data-pane="live" data-feature="liveDuplex" aria-label="Live 对话：持续听、看与回答" data-tip="Live 对话：持续听、看与回答" data-i18n-attr="aria-label:nav.live.aria;data-tip:nav.live.aria">
-              <span class="nav-icon" aria-hidden="true">◉</span>
-              <span><strong data-i18n="nav.live.title">Live 对话</strong><small data-i18n="nav.live.description">持续听、看与回答</small></span>
-            </button>
             <button class="nav-item" type="button" data-pane="voice" aria-label="回复语音：朗读、引擎与音色" data-tip="回复语音：朗读、引擎与音色" data-i18n-attr="aria-label:nav.voice.aria;data-tip:nav.voice.aria">
               <span class="nav-icon" aria-hidden="true">♪</span>
               <span><strong data-i18n="nav.voice.title">回复语音</strong><small data-i18n="nav.voice.description">朗读、引擎与音色</small></span>
@@ -50,9 +46,9 @@
           </div>
           <div class="nav-group">
             <p class="nav-label" data-i18n="nav.group.app">应用</p>
-            <button class="nav-item" type="button" data-pane="models" aria-label="模型服务：可选接入本机 Magpie" data-tip="模型服务：可选接入本机 Magpie" data-i18n-attr="aria-label:nav.models.aria;data-tip:nav.models.aria">
+            <button class="nav-item" type="button" data-pane="models" aria-label="模型服务：Magpie 与 Live 提供商" data-tip="模型服务：Magpie 与 Live 提供商" data-i18n-attr="aria-label:nav.models.aria;data-tip:nav.models.aria">
               <span class="nav-icon" aria-hidden="true">⇄</span>
-              <span><strong data-i18n="nav.models.title">模型服务</strong><small data-i18n="nav.models.description">可选接入本机 Magpie</small></span>
+              <span><strong data-i18n="nav.models.title">模型服务</strong><small data-i18n="nav.models.description">Magpie 与 Live 提供商</small></span>
             </button>
             <button class="nav-item" type="button" data-pane="system" aria-label="系统状态：诊断与退出" data-tip="系统状态：诊断与退出" data-i18n-attr="aria-label:nav.system.aria;data-tip:nav.system.aria">
               <span class="nav-icon" aria-hidden="true">⚙</span>
@@ -143,21 +139,30 @@
           </div>
           <button id="session-connect" class="primary" data-i18n="home.connect.connect">连接</button>
         </div>
+        <div class="mode-strip">
+          <label>
+            <span data-i18n="home.connect.mode">工作模式</span>
+            <select id="session-mode">
+              <option value="dry-run" data-i18n="mode.dryRun.full">预演 · 只看计划，不执行</option>
+              <option value="guide" data-i18n="mode.guide.full">引导 · 逐步说明如何操作</option>
+              <option value="drive" data-i18n="mode.drive.full">操控 · 获准后操作键鼠</option>
+              <option value="background" data-i18n="mode.background.full">后台 · 操作指定应用</option>
+            </select>
+          </label>
+          <label class="live-overlay">
+            <input id="live-overlay-toggle" type="checkbox" role="switch" />
+            <span>
+              <strong data-i18n="live.overlay.title">Live 叠加</strong>
+              <small data-i18n="live.overlay.body">在当前工作模式上持续听、看和回答，不替换模式。</small>
+            </span>
+          </label>
+        </div>
         <details class="advanced">
           <summary data-i18n="home.connect.advanced">高级连接设置</summary>
           <div class="advanced-grid">
             <label>
               <span data-i18n="home.connect.address">服务地址</span>
               <input id="brain-url" type="url" value="ws://127.0.0.1:8765/v1/session" />
-            </label>
-            <label>
-              <span data-i18n="home.connect.mode">工作模式</span>
-              <select id="session-mode">
-                <option value="dry-run" data-i18n="mode.dryRun.full">预演 · 只看计划，不执行</option>
-                <option value="guide" data-i18n="mode.guide.full">引导 · 逐步说明如何操作</option>
-                <option value="drive" data-i18n="mode.drive.full">操控 · 获准后操作键鼠</option>
-                <option value="background" data-i18n="mode.background.full">后台 · 操作指定应用</option>
-              </select>
             </label>
             <label>
               <span data-i18n="home.connect.target">目标应用</span>
@@ -213,32 +218,35 @@
         <div id="keys" class="keys" data-i18n="ptt.idle">等待按键</div>
       </section>
 
-      <section id="live-card" class="card live-card" data-pane="live" hidden>
-        <div class="live-heading">
-          <div>
-            <p class="eyebrow" data-i18n="live.eyebrow">实时对话</p>
-            <h2 data-i18n="live.title">和 Freefall 连续对话</h2>
-            <p class="copy" data-i18n="live.body">边看屏幕边交流。界面只显示当前状态和文字转录，原始音频不会进入任务历史。</p>
-          </div>
-          <span id="live-phase" class="phase" data-i18n="live.phase.off">未开始</span>
-        </div>
-        <div class="live-meta">
-          <span id="live-provider">实时服务：未选择</span>
-          <span id="live-activity" data-i18n="live.activity.idle">无人说话</span>
-          <span id="live-audio-status" data-i18n="live.audio.off">音频未开启</span>
-        </div>
-        <div class="actions">
-          <button id="live-start" class="primary" data-i18n="live.start">开始连续对话</button>
-          <button id="live-consent" hidden data-i18n="live.consent">允许使用麦克风</button>
-          <button id="live-stop" data-i18n="live.stop">停止并静音</button>
-        </div>
-        <p id="live-error" class="result bad"></p>
-        <div id="live-transcripts" class="transcripts"></div>
-        <details class="advanced live-technical">
-          <summary data-i18n="live.technical">音频与连接详情</summary>
-          <div class="live-meta">
-            <span id="live-format">24 kHz · mono · PCM16</span>
-            <span id="live-generation">第 1 段</span>
+      <section id="live-card" class="card live-card" data-pane="home" hidden>
+        <details id="live-details" class="live-details">
+          <summary class="live-heading">
+            <div>
+              <p class="eyebrow" data-i18n="live.eyebrow">实时状态</p>
+              <h2 data-i18n="live.title">Live 运行状态与转录</h2>
+              <p class="copy" data-i18n="live.body">Live 叠加在当前工作模式上。这里显示运行状态和文字转录，原始音频不会进入任务历史。</p>
+            </div>
+            <span id="live-phase" class="phase" data-i18n="live.phase.off">未开始</span>
+          </summary>
+          <div class="live-details-body">
+            <div class="live-meta">
+              <span id="live-provider">实时服务：未选择</span>
+              <span id="live-activity" data-i18n="live.activity.idle">无人说话</span>
+              <span id="live-audio-status" data-i18n="live.audio.off">音频未开启</span>
+            </div>
+            <div class="actions live-actions">
+              <button id="live-consent" hidden data-i18n="live.consent">允许使用麦克风</button>
+              <button id="live-stop" data-i18n="live.stop">停止并静音</button>
+            </div>
+            <p id="live-error" class="result bad"></p>
+            <div id="live-transcripts" class="transcripts"></div>
+            <details class="advanced live-technical">
+              <summary data-i18n="live.technical">音频与连接详情</summary>
+              <div class="live-meta">
+                <span id="live-format">24 kHz · mono · PCM16</span>
+                <span id="live-generation">第 1 段</span>
+              </div>
+            </details>
           </div>
         </details>
       </section>
@@ -428,6 +436,107 @@
         <p class="copy" data-i18n="models.restart">保存后需重启 Freefall brain 才会生效；检测失败或未启用时不会修改现有配置。</p>
       </section>
 
+      <section id="live-provider-card" class="card live-provider-card" data-pane="models">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow" data-i18n="liveSetup.eyebrow">Live 实时语音</p>
+            <h2 data-i18n="liveSetup.title">配置 Live 提供商与密钥</h2>
+            <p class="copy" data-i18n="liveSetup.body">三个提供商的密钥互不覆盖，可以分别保存；一次 Live 只会使用当前选中的提供商。密钥只写入 Windows 凭据管理器，不进入任务历史、诊断或界面快照。</p>
+          </div>
+          <span class="phase" data-i18n="liveSetup.optional">一次只使用一个提供商</span>
+        </div>
+        <label class="provider-selector">
+          <span data-i18n="liveSetup.provider.label">当前 Live 提供商</span>
+          <select id="live-provider-select" disabled>
+            <option value="gemini_live" data-i18n="liveSetup.provider.gemini">Gemini Live</option>
+            <option value="openai_realtime" data-i18n="liveSetup.provider.openai">OpenAI Realtime</option>
+            <option value="qwen_omni" data-i18n="liveSetup.provider.qwen">Qwen Omni</option>
+          </select>
+          <small id="live-provider-current" class="provider-current" data-i18n="liveSetup.provider.checking">正在读取当前设置</small>
+        </label>
+        <p id="live-provider-help" class="copy" data-i18n="liveSetup.provider.help">切换只影响后续 Live 会话，不会清除其他已保存的密钥。</p>
+        <p id="live-provider-result" class="result" aria-live="polite" hidden></p>
+
+        <div class="live-key-list">
+          <div class="live-key-row" data-live-provider="gemini_live">
+            <div class="live-key-heading">
+              <strong data-i18n="liveSetup.provider.gemini">Gemini Live</strong>
+              <span id="live-key-state-gemini" class="phase" data-i18n="liveSetup.status.checking">检查中</span>
+            </div>
+            <label class="secret-field">
+              <span data-i18n="liveSetup.key.label">API 密钥</span>
+              <input
+                id="live-key-gemini"
+                type="password"
+                maxlength="512"
+                autocomplete="off"
+                autocapitalize="none"
+                autocorrect="off"
+                spellcheck="false"
+                placeholder="输入新的 API 密钥"
+                data-i18n-attr="placeholder:liveSetup.key.placeholder"
+              />
+            </label>
+            <div class="actions">
+              <button id="live-key-save-gemini" class="primary" data-i18n="liveSetup.key.save">保存密钥</button>
+              <button id="live-key-clear-gemini" data-i18n="liveSetup.key.clear">清除已保存密钥</button>
+            </div>
+          </div>
+
+          <div class="live-key-row" data-live-provider="openai_realtime">
+            <div class="live-key-heading">
+              <strong data-i18n="liveSetup.provider.openai">OpenAI Realtime</strong>
+              <span id="live-key-state-openai" class="phase" data-i18n="liveSetup.status.checking">检查中</span>
+            </div>
+            <label class="secret-field">
+              <span data-i18n="liveSetup.key.label">API 密钥</span>
+              <input
+                id="live-key-openai"
+                type="password"
+                maxlength="512"
+                autocomplete="off"
+                autocapitalize="none"
+                autocorrect="off"
+                spellcheck="false"
+                placeholder="输入新的 API 密钥"
+                data-i18n-attr="placeholder:liveSetup.key.placeholder"
+              />
+            </label>
+            <div class="actions">
+              <button id="live-key-save-openai" class="primary" data-i18n="liveSetup.key.save">保存密钥</button>
+              <button id="live-key-clear-openai" data-i18n="liveSetup.key.clear">清除已保存密钥</button>
+            </div>
+          </div>
+
+          <div class="live-key-row" data-live-provider="qwen_omni">
+            <div class="live-key-heading">
+              <strong data-i18n="liveSetup.provider.qwen">Qwen Omni</strong>
+              <span id="live-key-state-qwen" class="phase" data-i18n="liveSetup.status.checking">检查中</span>
+            </div>
+            <label class="secret-field">
+              <span data-i18n="liveSetup.key.label">API 密钥</span>
+              <input
+                id="live-key-qwen"
+                type="password"
+                maxlength="512"
+                autocomplete="off"
+                autocapitalize="none"
+                autocorrect="off"
+                spellcheck="false"
+                placeholder="输入新的 API 密钥"
+                data-i18n-attr="placeholder:liveSetup.key.placeholder"
+              />
+            </label>
+            <div class="actions">
+              <button id="live-key-save-qwen" class="primary" data-i18n="liveSetup.key.save">保存密钥</button>
+              <button id="live-key-clear-qwen" data-i18n="liveSetup.key.clear">清除已保存密钥</button>
+            </div>
+          </div>
+        </div>
+        <p class="copy" data-i18n="liveSetup.key.help">密钥只写入 Windows 凭据管理器。保存后会立即清空对应密码框；界面只显示是否已配置，不会读回或显示密钥。</p>
+        <p id="live-key-result" class="result" aria-live="polite" hidden></p>
+      </section>
+
       <section class="card settings-card" data-pane="system">
         <div>
           <p class="eyebrow" data-i18n="settings.group.appearance">外观与语言</p>
@@ -455,6 +564,7 @@
     <div id="nav-tooltip" class="nav-tooltip" role="tooltip" hidden></div>
     <script src="i18n-catalog.js"></script>
     <script src="i18n.js"></script>
+    <script src="live-provider-settings.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

@@ -5,6 +5,7 @@ const path = require("node:path");
 
 const catalog = require("./i18n-catalog.js");
 const i18n = require("./i18n.js");
+const liveSettings = require("./live-provider-settings.js");
 
 function placeholders(message) {
   return [...message.matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((match) => match[1]).sort();
@@ -43,6 +44,12 @@ test("required settings and feature areas are covered", () => {
     "home.consent.granted",
     "live.phase.awaiting_consent",
     "speech.help.cloud",
+    "liveSetup.status.notConfigured",
+    "liveSetup.key.help",
+    "liveSetup.error.invalid",
+    "liveSetup.provider.gemini",
+    "liveSetup.provider.openai",
+    "liveSetup.provider.qwen",
     "overlay.saved.deleted",
     "overlay.teaching.current",
     "history.copyFailed",
@@ -56,12 +63,33 @@ test("required settings and feature areas are covered", () => {
   }
 });
 
+test("every declared navigation pane has a matching display rule", () => {
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const styles = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  const paneMeta = app.match(/const paneMeta = \{([\s\S]*?)\n\};/)?.[1] ?? "";
+  const panes = [...paneMeta.matchAll(/^\s{2}([a-z]+):/gm)].map((match) => match[1]);
+  assert.ok(panes.length >= 6);
+  for (const pane of panes) {
+    assert.match(
+      styles,
+      new RegExp(`body\\[data-pane="${pane}"\\] \\.content > \\[data-pane="${pane}"\\]`),
+      `missing display rule for pane ${pane}`,
+    );
+  }
+});
+
 test("the HTML loads i18n first and every bound static key exists", () => {
   const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
   const catalogScript = html.indexOf('<script src="i18n-catalog.js"></script>');
   const moduleScript = html.indexOf('<script src="i18n.js"></script>');
+  const liveSettingsScript = html.indexOf('<script src="live-provider-settings.js"></script>');
   const appScript = html.indexOf('<script src="app.js"></script>');
-  assert.ok(catalogScript >= 0 && moduleScript > catalogScript && appScript > moduleScript);
+  assert.ok(
+    catalogScript >= 0 &&
+      moduleScript > catalogScript &&
+      liveSettingsScript > moduleScript &&
+      appScript > liveSettingsScript,
+  );
 
   const keys = new Set();
   for (const match of html.matchAll(/\bdata-i18n="([^"]+)"/g)) keys.add(match[1]);
@@ -73,6 +101,107 @@ test("the HTML loads i18n first and every bound static key exists", () => {
     assert.ok(catalog.languages["zh-CN"][key], `missing Chinese HTML key ${key}`);
     assert.ok(catalog.languages["en-US"][key], `missing English HTML key ${key}`);
   }
+});
+
+test("Live provider controls expose three empty password fields and keys stay out of browser storage and rendered text", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const select = html.match(/<select\b[^>]*\bid="live-provider-select"[^>]*>[\s\S]*?<\/select>/)?.[0] ?? "";
+  assert.ok(select, "Live provider selector must exist");
+  for (const provider of liveSettings.PROVIDERS) {
+    assert.match(select, new RegExp(`<option\\s+value="${provider}"`));
+  }
+  const optionValues = [...select.matchAll(/<option\b[^>]*\bvalue="([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(optionValues, [...liveSettings.PROVIDERS]);
+
+  for (const id of ["gemini", "openai", "qwen"]) {
+    const input =
+      html.match(new RegExp(`<input\\b[^>]*\\bid="live-key-${id}"[^>]*>`, "s"))?.[0] ?? "";
+    assert.ok(input, `missing password field for ${id}`);
+    assert.match(input, /\btype="password"/);
+    assert.match(input, /\bautocomplete="off"/);
+    assert.doesNotMatch(input, /\bvalue\s*=/i, "key fields must never be pre-filled");
+    assert.match(html, new RegExp(`id="live-key-save-${id}"`));
+    assert.match(html, new RegExp(`id="live-key-clear-${id}"`));
+  }
+  for (const provider of liveSettings.PROVIDERS) {
+    assert.match(html, new RegExp(`data-live-provider="${provider}"`));
+  }
+
+  assert.match(app, /invoke\("save_live_key",\s*\{\s*provider,\s*apiKey\s*\}\)/);
+  assert.match(app, /invoke\("clear_live_key",\s*\{\s*provider\s*\}\)/);
+  assert.match(app, /invoke\("live_key_status"\)/);
+  assert.match(app, /invoke\("live_provider_get"\)/);
+  assert.match(app, /invoke\("select_live_provider",\s*\{\s*provider:\s*requested\s*\}\)/);
+  assert.doesNotMatch(app, /invoke\("(?:save|clear)_gemini_key"/);
+  assert.doesNotMatch(
+    app,
+    /(?:localStorage\.setItem|sessionStorage\.setItem|textContent\s*=|innerHTML\s*=)[^;\n]*(?:apiKey|liveProvider)/i,
+    "Live keys and provider state must not be persisted by browser storage or written into rendered text",
+  );
+});
+
+test("Live key slots are independent while only one provider can be selected", () => {
+  assert.deepEqual([...liveSettings.PROVIDERS], [
+    "gemini_live",
+    "openai_realtime",
+    "qwen_omni",
+  ]);
+  const initial = liveSettings.normalizeStatuses({
+    gemini: false,
+    openai: true,
+    qwen: false,
+  });
+  const geminiSaved = liveSettings.updateKeyConfigured(initial, "gemini_live", true);
+  assert.deepEqual(geminiSaved, {
+    gemini_live: true,
+    openai_realtime: true,
+    qwen_omni: false,
+  });
+  const allSaved = liveSettings.updateKeyConfigured(geminiSaved, "qwen_omni", true);
+  assert.deepEqual(allSaved, {
+    gemini_live: true,
+    openai_realtime: true,
+    qwen_omni: true,
+  });
+  const openaiCleared = liveSettings.updateKeyConfigured(allSaved, "openai_realtime", false);
+  assert.deepEqual(openaiCleared, {
+    gemini_live: true,
+    openai_realtime: false,
+    qwen_omni: true,
+  });
+
+  assert.deepEqual(
+    liveSettings.PROVIDERS.map((provider) => liveSettings.normalizeProvider(provider)),
+    [...liveSettings.PROVIDERS],
+  );
+  assert.equal(liveSettings.normalizeProvider("openai-realtime"), "openai_realtime");
+  assert.equal(liveSettings.normalizeProvider("gemini_live,openai_realtime"), null);
+});
+
+test("Live has one overlay switch on Home and mode changes reconnect without replacing the mode", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const mode = html.match(/<select\b[^>]*\bid="session-mode"[^>]*>/)?.[0] ?? "";
+  const overlay = html.match(/<input\b[^>]*\bid="live-overlay-toggle"[^>]*>/)?.[0] ?? "";
+  const liveCard = html.match(/<section\b[^>]*\bid="live-card"[^>]*>[\s\S]*?<\/section>/)?.[0] ?? "";
+
+  assert.ok(mode, "the base work-mode selector must remain separate");
+  assert.ok(overlay, "the home page needs a Live overlay switch");
+  assert.match(overlay, /\btype="checkbox"/);
+  assert.match(overlay, /\brole="switch"/);
+  assert.doesNotMatch(html, /data-pane="live"/, "Live is not a top-level work mode or navigation pane");
+  assert.doesNotMatch(html, /\bid="live-start"/, "there must be no second Live switch");
+  assert.match(liveCard, /data-pane="home"/);
+  assert.match(liveCard, /id="live-details"/);
+  assert.match(liveCard, /id="live-consent"/);
+  assert.match(liveCard, /id="live-stop"/);
+
+  assert.match(app, /buttons\.sessionMode\.addEventListener\("change",\s*\(\)\s*=>\s*changeSessionMode\(\)\)/);
+  assert.match(app, /if \(liveDesired\) byId\("live-details"\)\.open = true/);
+  assert.match(app, /async function changeSessionMode\(\)[\s\S]*?connectFromControls\(\)/);
+  assert.match(app, /async function setLiveEnabled\(enabled\)[\s\S]*?if \(enabled\)[\s\S]*?connectFromControls\(\)[\s\S]*?invoke\("live_start"\)/);
+  assert.doesNotMatch(app, /buttons\.liveStart/);
 });
 
 test("expand and collapse labels are localized DOM text instead of CSS copy", () => {
