@@ -1,11 +1,53 @@
-const GEMINI_CREDENTIAL_TARGET: &str = "Freefall/gemini-live-api-key";
+use serde::Serialize;
+
+use crate::live_settings::LiveProvider;
+
 const MAX_API_KEY_BYTES: usize = 512;
 
-pub(crate) fn save_gemini_key(api_key: &str) -> Result<(), String> {
-    let api_key = validate_gemini_api_key(api_key)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LiveKeyStatus {
+    pub gemini: bool,
+    pub openai: bool,
+    pub qwen: bool,
+}
+
+fn credential_target(provider: LiveProvider) -> &'static str {
+    match provider {
+        LiveProvider::GeminiLive => "Freefall/gemini-live-api-key",
+        LiveProvider::OpenAiRealtime => "Freefall/openai-live-api-key",
+        LiveProvider::QwenOmni => "Freefall/qwen-live-api-key",
+    }
+}
+
+fn environment_name(provider: LiveProvider) -> &'static str {
+    match provider {
+        LiveProvider::GeminiLive => "GEMINI_API_KEY",
+        LiveProvider::OpenAiRealtime => "OPENAI_API_KEY",
+        LiveProvider::QwenOmni => "DASHSCOPE_API_KEY",
+    }
+}
+
+fn provider_label(provider: LiveProvider) -> &'static str {
+    match provider {
+        LiveProvider::GeminiLive => "Gemini",
+        LiveProvider::OpenAiRealtime => "OpenAI",
+        LiveProvider::QwenOmni => "Qwen",
+    }
+}
+
+pub fn status() -> LiveKeyStatus {
+    LiveKeyStatus {
+        gemini: has(LiveProvider::GeminiLive),
+        openai: has(LiveProvider::OpenAiRealtime),
+        qwen: has(LiveProvider::QwenOmni),
+    }
+}
+
+pub fn save(provider: LiveProvider, api_key: &str) -> Result<(), String> {
+    let api_key = validate_api_key(provider, api_key)?;
     #[cfg(windows)]
     {
-        write_secret(GEMINI_CREDENTIAL_TARGET, &api_key)
+        write_secret(credential_target(provider), &api_key)
     }
     #[cfg(not(windows))]
     {
@@ -14,56 +56,69 @@ pub(crate) fn save_gemini_key(api_key: &str) -> Result<(), String> {
     }
 }
 
-pub(crate) fn has_gemini_key() -> bool {
+pub fn has(provider: LiveProvider) -> bool {
     #[cfg(windows)]
     {
-        read_secret(GEMINI_CREDENTIAL_TARGET)
+        read_secret(credential_target(provider))
             .ok()
             .flatten()
-            .and_then(|key| validate_gemini_api_key(&key).ok())
+            .and_then(|key| validate_api_key(provider, &key).ok())
             .is_some()
     }
     #[cfg(not(windows))]
     {
+        let _ = provider;
         false
     }
 }
 
-pub(crate) fn clear_gemini_key() -> Result<(), String> {
+pub fn clear(provider: LiveProvider) -> Result<(), String> {
     #[cfg(windows)]
     {
-        delete_secret(GEMINI_CREDENTIAL_TARGET)
+        delete_secret(credential_target(provider))
     }
     #[cfg(not(windows))]
     {
+        let _ = provider;
         Ok(())
     }
 }
 
-pub(crate) fn load_gemini_key_for_runtime() -> Option<String> {
-    #[cfg(windows)]
-    {
-        read_secret(GEMINI_CREDENTIAL_TARGET)
-            .ok()
-            .flatten()
-            .and_then(|key| validate_gemini_api_key(&key).ok())
+pub fn runtime_environment() -> Vec<(String, String)> {
+    let mut values = Vec::new();
+    for provider in [
+        LiveProvider::GeminiLive,
+        LiveProvider::OpenAiRealtime,
+        LiveProvider::QwenOmni,
+    ] {
+        #[cfg(windows)]
+        {
+            if let Some(key) = read_secret(credential_target(provider))
+                .ok()
+                .flatten()
+                .and_then(|key| validate_api_key(provider, &key).ok())
+            {
+                values.push((environment_name(provider).to_string(), key));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = provider;
+        }
     }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    values
 }
 
-fn validate_gemini_api_key(api_key: &str) -> Result<String, String> {
+fn validate_api_key(provider: LiveProvider, api_key: &str) -> Result<String, String> {
     if api_key.is_empty() {
-        return Err("Gemini API key cannot be empty".into());
+        return Err(format!("{} API key cannot be empty", provider_label(provider)));
     }
     if api_key.len() > MAX_API_KEY_BYTES
         || api_key
             .chars()
             .any(|character| character.is_control() || character.is_whitespace())
     {
-        return Err("Gemini API key format is invalid".into());
+        return Err(format!("{} API key format is invalid", provider_label(provider)));
     }
     Ok(api_key.to_string())
 }
@@ -158,14 +213,14 @@ mod tests {
 
     fn test_target() -> String {
         format!(
-            "Freefall/test/gemini-live-{}-{}",
+            "Freefall/test/live-{}-{}",
             std::process::id(),
             AtomicU64::new(0).fetch_add(1, Ordering::SeqCst)
         )
     }
 
     #[test]
-    fn gemini_key_round_trips_and_clears_through_windows_credential_manager() {
+    fn live_keys_round_trip_and_clear_through_windows_credential_manager() {
         let target = test_target();
         write_secret(&target, "AIza-test-value").unwrap();
         assert_eq!(read_secret(&target).unwrap().as_deref(), Some("AIza-test-value"));
@@ -175,13 +230,37 @@ mod tests {
     }
 
     #[test]
-    fn gemini_keys_are_bounded_and_reject_empty_whitespace_and_controls() {
-        assert_eq!(validate_gemini_api_key("AIza-test").unwrap(), "AIza-test");
-        assert!(validate_gemini_api_key("").is_err());
-        assert!(validate_gemini_api_key(" AIza-test").is_err());
-        assert!(validate_gemini_api_key("AIza-test ").is_err());
-        assert!(validate_gemini_api_key("AIza test").is_err());
-        assert!(validate_gemini_api_key("AIza\r\ntest").is_err());
-        assert!(validate_gemini_api_key(&"x".repeat(513)).is_err());
+    fn live_keys_are_bounded_and_reject_empty_whitespace_and_controls() {
+        for provider in [
+            LiveProvider::GeminiLive,
+            LiveProvider::OpenAiRealtime,
+            LiveProvider::QwenOmni,
+        ] {
+            assert_eq!(validate_api_key(provider, "valid-test-key").unwrap(), "valid-test-key");
+            assert!(validate_api_key(provider, "").is_err());
+            assert!(validate_api_key(provider, " leading").is_err());
+            assert!(validate_api_key(provider, "trailing ").is_err());
+            assert!(validate_api_key(provider, "with space").is_err());
+            assert!(validate_api_key(provider, "with\r\ncontrol").is_err());
+            assert!(validate_api_key(provider, &"x".repeat(513)).is_err());
+        }
+    }
+
+    #[test]
+    fn providers_use_separate_credential_slots_and_environment_names() {
+        let targets: Vec<_> = [
+            LiveProvider::GeminiLive,
+            LiveProvider::OpenAiRealtime,
+            LiveProvider::QwenOmni,
+        ]
+        .into_iter()
+        .map(credential_target)
+        .collect();
+        assert_eq!(targets.len(), 3);
+        assert_ne!(targets[0], targets[1]);
+        assert_ne!(targets[1], targets[2]);
+        assert_eq!(environment_name(LiveProvider::GeminiLive), "GEMINI_API_KEY");
+        assert_eq!(environment_name(LiveProvider::OpenAiRealtime), "OPENAI_API_KEY");
+        assert_eq!(environment_name(LiveProvider::QwenOmni), "DASHSCOPE_API_KEY");
     }
 }
