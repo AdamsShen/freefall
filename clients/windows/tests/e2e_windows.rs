@@ -348,7 +348,9 @@ fn a_target_on_the_second_display_can_be_captured_and_pressed() {
     // SAFETY: the fixture window is on this desktop; moving it does not take focus from the test.
     unsafe {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetWindowRect, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
         use windows::core::w;
         let hwnd = FindWindowW(w!("FreefallFixture"), w!("Freefall Fixture")).expect("fixture window");
         let x = bounds[0] as i32 + 140;
@@ -390,7 +392,11 @@ fn a_target_on_the_second_display_can_be_captured_and_pressed() {
     assert!(c.capture_once().unwrap(), "second-display frame: {:?}", c.log);
 
     let (owner, w, h) = *frames.borrow().last().unwrap();
-    assert_eq!(owner, Some(target), "the frame came from the window on the second display");
+    assert_eq!(
+        owner,
+        Some(target),
+        "the frame came from the window on the second display"
+    );
     let tree = trees.borrow().last().unwrap().clone();
     let (table, _) = privacy::element_table(&tree, target, [w, h]);
     let field = table
@@ -433,7 +439,9 @@ fn a_target_on_the_second_display_can_be_captured_and_pressed() {
         }
     }
     assert!(
-        c.results.iter().any(|r| r.ok && r.observed.as_ref().is_some_and(|o| o["via"] == "ax-press")),
+        c.results
+            .iter()
+            .any(|r| r.ok && r.observed.as_ref().is_some_and(|o| o["via"] == "ax-press")),
         "{:?}",
         c.results
     );
@@ -601,7 +609,11 @@ fn a_password_field_is_found_and_blacked_out_of_the_frame() {
     );
     let out = Command::new(python).args(["-c", &script]).output().unwrap();
     let sum: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(999);
-    assert!(sum < 40, "password pixel was not black: {sum} at {x},{y}; stderr {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        sum < 40,
+        "password pixel was not black: {sum} at {x},{y}; stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = fixture;
 }
 
@@ -755,7 +767,12 @@ fn drive_returns_control_when_the_user_moves_the_mouse() {
             },
         };
         // SAFETY: one initialized mouse record, untagged so the hook treats it as the user.
-        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SendInput(&[input], size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32) };
+        unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::SendInput(
+                &[input],
+                size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
+            )
+        };
     };
     unsafe {
         let mut point = windows::Win32::Foundation::POINT::default();
@@ -769,7 +786,10 @@ fn drive_returns_control_when_the_user_moves_the_mouse() {
     std::thread::sleep(Duration::from_millis(80));
     let seen = monitor.drain();
     assert!(
-        seen.iter().filter(|e| matches!(e.kind, freefall_client_core::safety::UserEventKind::MouseMove)).count() >= 3,
+        seen.iter()
+            .filter(|e| matches!(e.kind, freefall_client_core::safety::UserEventKind::MouseMove))
+            .count()
+            >= 3,
         "the hook did not see the pointer moves: {seen:?}"
     );
     let wiggling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -792,13 +812,7 @@ fn drive_returns_control_when_the_user_moves_the_mouse() {
     options.owner_token = Some(token);
     options.display = Some(1);
     let transport = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
-    let (mut host, _) = Host::connect_with(
-        options,
-        transport,
-        backends,
-        Box::new(move || monitor.drain()),
-    )
-    .unwrap();
+    let (mut host, _) = Host::connect_with(options, transport, backends, Box::new(move || monitor.drain())).unwrap();
 
     // SAFETY: reading and moving the pointer on this desktop.
     let start = unsafe {
@@ -823,7 +837,11 @@ fn drive_returns_control_when_the_user_moves_the_mouse() {
             if let HostEvent::Confirm { id, .. } = &event {
                 host.reply_confirm(id, true).unwrap();
             }
-            if let HostEvent::Command { ok: false, error: Some(error), .. } = &event
+            if let HostEvent::Command {
+                ok: false,
+                error: Some(error),
+                ..
+            } = &event
                 && error.contains("interrupted")
             {
                 took_over = true;

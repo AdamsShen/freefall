@@ -28,8 +28,8 @@ mod app {
     use windows::Win32::UI::WindowsAndMessaging::{
         BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD,
         GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-        RegisterClassW, SW_SHOW, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-        WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        RegisterClassW, SW_SHOW, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_COMMAND, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -168,7 +168,14 @@ mod app {
                 BUTTON_ID,
                 [100, 110, 140, 34],
             )?;
-            child(hwnd, w!("STATIC"), w!("No press yet"), 0, STATUS_ID, [100, 156, 200, 20])?;
+            child(
+                hwnd,
+                w!("STATIC"),
+                w!("No press yet"),
+                0,
+                STATUS_ID,
+                [100, 156, 200, 20],
+            )?;
             let _ = ShowWindow(hwnd, SW_SHOW);
             SetTimer(Some(hwnd), 1, LIFETIME_MS, None);
             println!("ready pid={}", std::process::id());

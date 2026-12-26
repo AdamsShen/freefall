@@ -77,7 +77,8 @@ pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
         // The frame accepts the post and drops the character. Use the text
         // child when the chosen window is not itself an edit control.
         let class = probe::class_name(h);
-        if class != "Edit" && !class.starts_with("RichEdit")
+        if class != "Edit"
+            && !class.starts_with("RichEdit")
             && let Some(child) = probe::text_child(h).or_else(|| probe::text_child(top))
             && owned_by(child, target)
         {

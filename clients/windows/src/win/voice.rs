@@ -5,13 +5,19 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use windows::Win32::Media::Audio::{waveInClose, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart, waveInUnprepareHeader, HWAVEIN, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_PCM, WAVE_MAPPER};
+use windows::Win32::Media::Audio::{
+    HWAVEIN, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, waveInClose, waveInOpen, waveInPrepareHeader,
+    waveInReset, waveInStart, waveInUnprepareHeader,
+};
 
 static SPEAKING: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 pub fn mic_mark(open: bool) {
     if std::env::var_os("FREEFALL_MIC_DUMP").is_some() {
-        let _ = std::fs::write(std::env::temp_dir().join("freefall-mic.txt"), if open { "open" } else { "closed" });
+        let _ = std::fs::write(
+            std::env::temp_dir().join("freefall-mic.txt"),
+            if open { "open" } else { "closed" },
+        );
     }
 }
 
@@ -55,7 +61,8 @@ pub fn record_while(max_ms: u32, mut stop: impl FnMut() -> bool) -> Result<Vec<u
             let _ = waveInClose(handle);
             return Err(format!("microphone: prepare {prepared}"));
         }
-        let added = windows::Win32::Media::Audio::waveInAddBuffer(handle, &mut header, std::mem::size_of::<WAVEHDR>() as u32);
+        let added =
+            windows::Win32::Media::Audio::waveInAddBuffer(handle, &mut header, std::mem::size_of::<WAVEHDR>() as u32);
         if added != 0 {
             let _ = waveInUnprepareHeader(handle, &mut header, std::mem::size_of::<WAVEHDR>() as u32);
             let _ = waveInClose(handle);

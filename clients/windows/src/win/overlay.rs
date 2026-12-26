@@ -3,22 +3,21 @@
 
 use std::sync::Mutex;
 
-use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, EndPaint,
-    FillRect, GetDC,
-    LineTo, MoveToEx, Rectangle, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TextOutW, AC_SRC_ALPHA, AC_SRC_OVER,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, CreateCompatibleDC,
+    CreateDIBSection, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect,
+    GetDC, HBITMAP, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, Rectangle, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetSystemMetrics, GetWindowRect, RegisterClassW,
-    SetWindowDisplayAffinity, ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
-    WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GetSystemMetrics, GetWindowRect, RegisterClassW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
+    SetWindowDisplayAffinity, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_PAINT, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+use windows::core::w;
 
 #[derive(Clone, Default)]
 struct Scene {
@@ -145,7 +144,8 @@ unsafe fn paint_layered(hwnd: HWND) {
         ..Default::default()
     };
     let mut bits = std::ptr::null_mut();
-    let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or(HBITMAP::default());
+    let bitmap =
+        CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or(HBITMAP::default());
     if bitmap.0.is_null() || bits.is_null() {
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
@@ -182,7 +182,10 @@ unsafe fn paint_layered(hwnd: HWND) {
     }
     let _ = SelectObject(memory, old_pen);
     let _ = DeleteObject(pen.into());
-    let label = format!("Freefall  {}", if scene.state.is_empty() { "idle" } else { &scene.state });
+    let label = format!(
+        "Freefall  {}",
+        if scene.state.is_empty() { "idle" } else { &scene.state }
+    );
     let text: Vec<u16> = label.encode_utf16().collect();
     SetBkMode(memory, TRANSPARENT);
     SetTextColor(memory, COLORREF(0x00F7F4F2));
@@ -207,7 +210,10 @@ unsafe fn paint_layered(hwnd: HWND) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    let destination = POINT { x: rect.left, y: rect.top };
+    let destination = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
     let size = SIZE { cx: width, cy: height };
     let source = POINT { x: 0, y: 0 };
     let _ = UpdateLayeredWindow(
@@ -279,7 +285,8 @@ fn overlaps(mark: &Mark, hide: &[[f64; 4]]) -> bool {
         Mark::Point { x, y, .. } | Mark::Circle { x, y, .. } | Mark::Rect { x, y, .. } => (*x as f64, *y as f64),
         Mark::Arrow { x1, y1, .. } => (*x1 as f64, *y1 as f64),
     };
-    hide.iter().any(|rect| x >= rect[0] && y >= rect[1] && x <= rect[0] + rect[2] && y <= rect[1] + rect[3])
+    hide.iter()
+        .any(|rect| x >= rect[0] && y >= rect[1] && x <= rect[0] + rect[2] && y <= rect[1] + rect[3])
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
