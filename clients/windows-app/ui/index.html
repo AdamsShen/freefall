@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Freefall</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body data-pane="home">
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Freefall 导航" data-i18n-attr="aria-label:nav.label">
+        <div class="sidebar-head">
+          <div class="brand">
+            <div class="mark" aria-hidden="true">F</div>
+            <div class="brand-copy">
+              <p class="eyebrow" data-i18n="brand.eyebrow">桌面语音助手</p>
+              <h1 data-i18n="common.freefall">Freefall</h1>
+            </div>
+          </div>
+          <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-expanded="true" aria-label="收起导航栏，仅显示图标" title="收起导航栏，仅显示图标" data-i18n-attr="aria-label:nav.sidebar.collapse;title:nav.sidebar.collapse">
+            <span aria-hidden="true">‹</span>
+          </button>
+        </div>
+        <nav class="nav-groups" aria-label="功能页面" data-i18n-attr="aria-label:nav.pages">
+          <div class="nav-group">
+            <p class="nav-label" data-i18n="nav.group.work">工作</p>
+            <button class="nav-item active" type="button" data-pane="home" aria-current="page" aria-label="主页：授权、连接与任务" data-tip="主页：授权、连接与任务" data-i18n-attr="aria-label:nav.home.aria;data-tip:nav.home.aria">
+              <span class="nav-icon" aria-hidden="true">⌂</span>
+              <span><strong data-i18n="nav.home.title">主页</strong><small data-i18n="nav.home.description">授权、连接与任务</small></span>
+            </button>
+            <button class="nav-item" type="button" data-pane="live" data-feature="liveDuplex" aria-label="Live 对话：持续听、看与回答" data-tip="Live 对话：持续听、看与回答" data-i18n-attr="aria-label:nav.live.aria;data-tip:nav.live.aria">
+              <span class="nav-icon" aria-hidden="true">◉</span>
+              <span><strong data-i18n="nav.live.title">Live 对话</strong><small data-i18n="nav.live.description">持续听、看与回答</small></span>
+            </button>
+            <button class="nav-item" type="button" data-pane="voice" aria-label="回复语音：朗读、引擎与音色" data-tip="回复语音：朗读、引擎与音色" data-i18n-attr="aria-label:nav.voice.aria;data-tip:nav.voice.aria">
+              <span class="nav-icon" aria-hidden="true">♪</span>
+              <span><strong data-i18n="nav.voice.title">回复语音</strong><small data-i18n="nav.voice.description">朗读、引擎与音色</small></span>
+            </button>
+            <button class="nav-item" type="button" data-pane="teaching" data-feature="richOverlay" aria-label="屏幕教学：标注与步骤" data-tip="屏幕教学：标注与步骤" data-i18n-attr="aria-label:nav.teaching.aria;data-tip:nav.teaching.aria">
+              <span class="nav-icon" aria-hidden="true">✎</span>
+              <span><strong data-i18n="nav.teaching.title">屏幕教学</strong><small data-i18n="nav.teaching.description">标注与步骤</small></span>
+            </button>
+          </div>
+          <div class="nav-group">
+            <p class="nav-label" data-i18n="nav.group.records">记录</p>
+            <button class="nav-item" type="button" data-pane="history" data-feature="historyV2" aria-label="任务历史：步骤、耗时与回放" data-tip="任务历史：步骤、耗时与回放" data-i18n-attr="aria-label:nav.history.aria;data-tip:nav.history.aria">
+              <span class="nav-icon" aria-hidden="true">◷</span>
+              <span><strong data-i18n="nav.history.title">任务历史</strong><small data-i18n="nav.history.description">步骤、耗时与回放</small></span>
+            </button>
+          </div>
+          <div class="nav-group">
+            <p class="nav-label" data-i18n="nav.group.app">应用</p>
+            <button class="nav-item" type="button" data-pane="models" aria-label="模型服务：可选接入本机 Magpie" data-tip="模型服务：可选接入本机 Magpie" data-i18n-attr="aria-label:nav.models.aria;data-tip:nav.models.aria">
+              <span class="nav-icon" aria-hidden="true">⇄</span>
+              <span><strong data-i18n="nav.models.title">模型服务</strong><small data-i18n="nav.models.description">可选接入本机 Magpie</small></span>
+            </button>
+            <button class="nav-item" type="button" data-pane="system" aria-label="系统状态：诊断与退出" data-tip="系统状态：诊断与退出" data-i18n-attr="aria-label:nav.system.aria;data-tip:nav.system.aria">
+              <span class="nav-icon" aria-hidden="true">⚙</span>
+              <span><strong data-i18n="nav.system.title">系统状态</strong><small data-i18n="nav.system.description">诊断与退出</small></span>
+            </button>
+          </div>
+        </nav>
+        <div class="sidebar-foot">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span data-i18n="brand.tagline">清楚授权 · 随时停止</span>
+        </div>
+      </aside>
+      <div
+        id="sidebar-resizer"
+        class="sidebar-resizer"
+        role="separator"
+        aria-label="调整导航栏宽度"
+        data-i18n-attr="aria-label:nav.resize"
+        aria-orientation="vertical"
+        aria-valuemin="76"
+        aria-valuemax="320"
+        aria-valuenow="232"
+        tabindex="0"
+      ></div>
+
+      <main class="shell">
+        <header class="topbar">
+          <div>
+            <p id="pane-eyebrow" class="eyebrow">工作</p>
+            <h1 id="pane-title">主页</h1>
+          </div>
+        <div class="product-status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="phase" class="phase" data-i18n="common.starting">正在启动</span>
+        </div>
+      </header>
+        <div class="content">
+
+      <section class="card hero" data-pane="home">
+        <div>
+          <p class="eyebrow" data-i18n="home.hero.eyebrow">看着屏幕，直接说出你想做的事</p>
+          <h2 data-i18n="home.hero.title">让屏幕上的事，更容易完成。</h2>
+          <p class="copy" data-i18n="home.hero.body">
+            Freefall 会先理解你的任务，再按你的选择给出操作建议。屏幕共享、麦克风和键鼠控制分别确认，每一步都由你掌握。
+          </p>
+        </div>
+        <div class="trust-row" aria-label="隐私与安全原则" data-i18n-attr="aria-label:home.hero.privacyLabel">
+          <span data-i18n="home.hero.trustConsent">先确认，再共享</span>
+          <span data-i18n="home.hero.trustConfirmation">动作执行前可确认</span>
+          <span data-i18n="home.hero.trustHistory">历史自动脱敏</span>
+        </div>
+      </section>
+
+      <section class="card consent-card" data-pane="home">
+        <div>
+          <p class="eyebrow" data-i18n="home.consent.eyebrow">屏幕共享</p>
+          <h2 data-i18n="home.consent.title">允许 Freefall 查看屏幕</h2>
+          <p class="copy" data-i18n="home.consent.body">
+            只有你明确允许后才会开始共享。你可以拒绝，拒绝后不会发送屏幕内容，也不会启动需要屏幕的会话。
+          </p>
+        </div>
+        <div class="actions">
+          <button id="request" class="primary" data-i18n="home.consent.request">开始授权</button>
+          <button id="approve" disabled data-i18n="home.consent.allow">允许共享</button>
+          <button id="deny" disabled data-i18n="home.consent.deny">暂不共享</button>
+        </div>
+        <p id="consent" class="result" data-i18n="home.consent.notGranted">尚未授权</p>
+      </section>
+
+      <section class="card" data-pane="home">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow" data-i18n="home.connect.eyebrow">开始使用</p>
+            <h2 data-i18n="home.connect.title">连接 Freefall 服务</h2>
+            <p class="copy" data-i18n="home.connect.body">
+              连接后，你输入的任务会交给 Freefall 处理。屏幕、麦克风和键鼠权限仍由你分别控制。
+            </p>
+          </div>
+          <span id="session-state" class="phase" data-i18n="home.connect.disconnected">未连接</span>
+        </div>
+        <div class="connect-row">
+          <div class="service-summary">
+            <span class="service-orb" aria-hidden="true"></span>
+            <span>
+              <strong data-i18n="home.connect.localService">本地服务</strong>
+              <small id="connection-hint">ws://127.0.0.1:8765/v1/session · 预演模式</small>
+            </span>
+          </div>
+          <button id="session-connect" class="primary" data-i18n="home.connect.connect">连接</button>
+        </div>
+        <details class="advanced">
+          <summary data-i18n="home.connect.advanced">高级连接设置</summary>
+          <div class="advanced-grid">
+            <label>
+              <span data-i18n="home.connect.address">服务地址</span>
+              <input id="brain-url" type="url" value="ws://127.0.0.1:8765/v1/session" />
+            </label>
+            <label>
+              <span data-i18n="home.connect.mode">工作模式</span>
+              <select id="session-mode">
+                <option value="dry-run" data-i18n="mode.dryRun.full">预演 · 只看计划，不执行</option>
+                <option value="guide" data-i18n="mode.guide.full">引导 · 逐步说明如何操作</option>
+                <option value="drive" data-i18n="mode.drive.full">操控 · 获准后操作键鼠</option>
+                <option value="background" data-i18n="mode.background.full">后台 · 操作指定应用</option>
+              </select>
+            </label>
+            <label>
+              <span data-i18n="home.connect.target">目标应用</span>
+              <input id="private-target" type="text" placeholder="后台模式必填，例如 notepad" data-i18n-attr="placeholder:home.connect.targetPlaceholder" />
+            </label>
+          </div>
+        </details>
+        <p id="session-error" class="notice" hidden></p>
+        <div class="task-composer">
+          <label class="field-label" for="task-text" data-i18n="home.connect.taskLabel">交给 Freefall 的任务</label>
+          <div class="submit-row">
+            <textarea id="task-text" rows="2" placeholder="例如：帮我整理当前页面上的待办事项" data-i18n-attr="placeholder:home.connect.taskPlaceholder"></textarea>
+            <button id="task-submit" class="primary" data-i18n="home.connect.start">开始</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="drive-consent-card" class="card confirm-card" data-pane="global" hidden>
+        <div>
+          <p class="eyebrow" data-i18n="drive.eyebrow">键鼠控制授权</p>
+          <h2 data-i18n="drive.title">允许当前会话操作键鼠</h2>
+          <p class="copy" data-i18n="drive.body">
+            操控模式可以点击、输入和发送快捷键。这项授权与屏幕共享分开；拒绝不会影响预演或引导模式。
+          </p>
+        </div>
+        <div class="actions">
+          <button id="drive-request" data-i18n="drive.request">开始授权</button>
+          <button id="drive-approve" class="primary" disabled data-i18n="drive.allow">允许操作键鼠</button>
+          <button id="drive-deny" disabled data-i18n="drive.deny">暂不允许</button>
+        </div>
+        <p id="drive-consent" class="result" data-i18n="drive.none">尚未授权键鼠控制</p>
+      </section>
+
+      <section id="confirm-card" class="card confirm-card" data-pane="global" hidden>
+        <div>
+          <p class="eyebrow" data-i18n="confirm.eyebrow">操作确认</p>
+          <h2 data-i18n="confirm.title">需要你的确认</h2>
+          <p id="confirm-summary" class="copy"></p>
+          <p id="confirm-countdown" class="muted"></p>
+        </div>
+        <div class="actions">
+          <button id="confirm-approve" class="primary" data-i18n="confirm.allow">允许这一步</button>
+          <button id="confirm-deny" data-i18n="confirm.deny">拒绝</button>
+        </div>
+      </section>
+
+      <section class="card compact" data-pane="home">
+        <div>
+          <p class="eyebrow" data-i18n="ptt.eyebrow">按住说话</p>
+          <h2 data-i18n="ptt.title">按住 Ctrl + Shift + Space</h2>
+          <p class="copy" data-i18n="ptt.body">按下后开始收音，松开后结束这段话。即使窗口隐藏在托盘里，也可以直接使用。</p>
+        </div>
+        <div id="keys" class="keys" data-i18n="ptt.idle">等待按键</div>
+      </section>
+
+      <section id="live-card" class="card live-card" data-pane="live" hidden>
+        <div class="live-heading">
+          <div>
+            <p class="eyebrow" data-i18n="live.eyebrow">实时对话</p>
+            <h2 data-i18n="live.title">和 Freefall 连续对话</h2>
+            <p class="copy" data-i18n="live.body">边看屏幕边交流。界面只显示当前状态和文字转录，原始音频不会进入任务历史。</p>
+          </div>
+          <span id="live-phase" class="phase" data-i18n="live.phase.off">未开始</span>
+        </div>
+        <div class="live-meta">
+          <span id="live-provider">实时服务：未选择</span>
+          <span id="live-activity" data-i18n="live.activity.idle">无人说话</span>
+          <span id="live-audio-status" data-i18n="live.audio.off">音频未开启</span>
+        </div>
+        <div class="actions">
+          <button id="live-start" class="primary" data-i18n="live.start">开始连续对话</button>
+          <button id="live-consent" hidden data-i18n="live.consent">允许使用麦克风</button>
+          <button id="live-stop" data-i18n="live.stop">停止并静音</button>
+        </div>
+        <p id="live-error" class="result bad"></p>
+        <div id="live-transcripts" class="transcripts"></div>
+        <details class="advanced live-technical">
+          <summary data-i18n="live.technical">音频与连接详情</summary>
+          <div class="live-meta">
+            <span id="live-format">24 kHz · mono · PCM16</span>
+            <span id="live-generation">第 1 段</span>
+          </div>
+        </details>
+      </section>
+
+      <section id="speech-card" class="card speech-card" data-pane="voice">
+        <div class="live-heading">
+          <div>
+            <p class="eyebrow" data-i18n="speech.eyebrow">回复语音</p>
+            <h2 data-i18n="speech.title">朗读 Freefall 的回答</h2>
+            <p class="copy" data-i18n="speech.body">默认关闭。开启后只朗读当前回答，不保存朗读文本或音频；按住说话、停止任务或开始 Live 时会立即停播。</p>
+          </div>
+          <span id="speech-status" class="phase" data-i18n="speech.status.disabled">已关闭</span>
+        </div>
+        <label class="capture-toggle">
+          <input id="speech-enabled" type="checkbox" />
+          <span data-i18n="speech.enabled">朗读普通任务回答</span>
+        </label>
+        <div class="speech-grid">
+          <label>
+            <span id="speech-voice-label" data-i18n="speech.voice.systemLabel">语音</span>
+            <select id="speech-voice">
+              <option value="" data-i18n="speech.voice.default">默认语音</option>
+            </select>
+          </label>
+          <label>
+            <span data-i18n="speech.engineLabel">语音引擎</span>
+            <select id="speech-engine">
+              <option value="system" data-i18n="speech.engine.system">Windows 本机语音（离线）</option>
+              <option value="openai" data-i18n="speech.engine.openai">OpenAI 云端语音</option>
+            </select>
+          </label>
+          <label>
+            <span><span data-i18n="speech.rate">语速</span> <strong id="speech-rate-label" data-i18n="speech.rate.normal">正常</strong></span>
+            <input id="speech-rate" type="range" min="0" max="100" step="5" value="50" />
+          </label>
+        </div>
+        <p id="speech-engine-help" class="copy"></p>
+        <div id="speech-key-panel" hidden>
+          <label>
+            <span><span data-i18n="speech.key.label">OpenAI 密钥</span> <strong id="speech-key-state" data-i18n="speech.key.notConfigured">未配置</strong></span>
+            <input
+              id="speech-api-key"
+              type="password"
+              maxlength="512"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="输入新的 API 密钥"
+              data-i18n-attr="placeholder:speech.key.placeholder"
+            />
+          </label>
+          <div class="actions">
+            <button id="speech-key-save" data-i18n="speech.key.save">保存密钥</button>
+            <button id="speech-key-clear" data-i18n="speech.key.clear">清除已保存密钥</button>
+          </div>
+          <p class="copy" data-i18n="speech.key.help">密钥只写入 Windows 凭据管理器，保存后立即清空输入框；界面不会读回密钥。</p>
+        </div>
+        <div class="actions">
+          <button id="speech-test" data-i18n="speech.test">试听</button>
+          <button id="speech-stop" data-i18n="speech.stop">立即停播</button>
+        </div>
+        <p id="speech-error" class="result bad" hidden></p>
+      </section>
+
+      <section id="overlay-card" class="card" data-pane="teaching" hidden>
+        <div>
+          <p class="eyebrow" data-i18n="overlay.eyebrow">屏幕标注</p>
+          <h2 data-i18n="overlay.title">在屏幕上直观说明</h2>
+          <p class="copy" data-i18n="overlay.body">
+            标注和答案卡片会显示在屏幕上方，默认不拦截鼠标点击；只有卡片上的按钮会接收操作。
+          </p>
+        </div>
+        <label id="drawing-capture-control" class="capture-toggle" hidden>
+          <input id="drawing-capture" type="checkbox" />
+          <span data-i18n="overlay.capture">允许 Freefall 查看并理解这些标注</span>
+        </label>
+        <div id="overlay-actions" class="actions" hidden>
+          <button id="overlay-clear" data-i18n="overlay.clear">清除标注</button>
+          <button id="overlay-pause" data-i18n="overlay.pause">暂停自动消失</button>
+          <button id="overlay-resume" data-i18n="overlay.resume">恢复自动消失</button>
+        </div>
+        <div class="overlay-tool-panel">
+          <div class="overlay-tool-copy">
+            <p class="eyebrow" data-i18n="overlay.teaching.eyebrow">多步骤教学</p>
+            <strong id="teaching-status" data-i18n="overlay.teaching.idle">尚未开始教学步骤</strong>
+            <p class="copy" data-i18n="overlay.teaching.body">模型给出编号步骤时，Freefall 会保存每一步当时的标注；可以前后切换并恢复对应画面。</p>
+          </div>
+          <div class="actions">
+            <button id="lesson-previous" disabled data-i18n="overlay.teaching.previous">上一步</button>
+            <button id="lesson-next" disabled data-i18n="overlay.teaching.next">下一步</button>
+          </div>
+        </div>
+        <div class="overlay-tool-panel">
+          <div class="overlay-tool-copy">
+            <p class="eyebrow" data-i18n="overlay.saved.eyebrow">标注保存</p>
+            <strong data-i18n="overlay.saved.title">保留当前圈画，稍后恢复</strong>
+            <p class="copy" data-i18n="overlay.saved.body">只保存圈、箭头、文字和画笔等标注，不保存答案卡片、聊天内容或密码字段。</p>
+          </div>
+          <div class="actions">
+            <button id="overlay-save" data-i18n="overlay.saved.save">保存当前标注</button>
+            <button id="overlay-restore" data-i18n="overlay.saved.restore">恢复已保存标注</button>
+            <button id="overlay-delete-saved" data-i18n="overlay.saved.delete">删除保存</button>
+          </div>
+        </div>
+        <p id="overlay-save-result" class="result" aria-live="polite"></p>
+      </section>
+
+      <section id="history-card" class="card history-card" data-pane="history" hidden>
+        <div class="history-heading">
+          <div>
+            <p class="eyebrow" data-i18n="history.eyebrow">任务记录</p>
+            <h2 data-i18n="history.title">最近的 Freefall 任务</h2>
+            <p class="copy" data-i18n="history.body">查看每次任务的步骤、状态和耗时。历史只保留脱敏后的文本与计时。</p>
+          </div>
+          <button id="history-refresh" class="ghost" data-i18n="history.refresh">刷新</button>
+        </div>
+        <p id="history-warning" class="notice" hidden></p>
+        <div class="history-tools">
+          <input id="history-search" type="search" placeholder="搜索标题、步骤或备注" autocomplete="off" data-i18n-attr="placeholder:history.search" />
+          <span id="history-count" class="muted"></span>
+        </div>
+        <div class="history-layout">
+          <div id="history-list" class="history-list" aria-live="polite"></div>
+          <article id="history-detail" class="history-detail">
+            <p class="muted" data-i18n="history.detailHint">选择一条任务查看六阶段耗时和步骤。</p>
+          </article>
+        </div>
+      </section>
+
+      <details id="system-details" class="card system-details" data-pane="system" open>
+        <summary>
+          <div>
+            <p class="eyebrow" data-i18n="system.eyebrow">应用状态</p>
+            <h2 data-i18n="system.title">运行诊断</h2>
+          </div>
+          <span id="system-summary" class="system-summary" data-i18n="common.checking">正在检查</span>
+          <span class="system-details-action" aria-hidden="true">
+            <span class="details-expand" data-i18n="common.expand">展开</span>
+            <span class="details-collapse" data-i18n="common.collapse">收起</span>
+          </span>
+        </summary>
+        <div class="summary">
+          <article>
+            <span data-i18n="system.tray">桌面托盘</span>
+            <strong id="tray" data-i18n="common.checking">检查中</strong>
+          </article>
+          <article>
+            <span data-i18n="system.webview">界面引擎</span>
+            <strong id="webview" data-i18n="common.checking">检查中</strong>
+          </article>
+          <article>
+            <span data-i18n="system.overlay">浮层引擎</span>
+            <strong id="overlay" data-i18n="common.checking">检查中</strong>
+          </article>
+          <article>
+            <span data-i18n="system.hotkey">语音快捷键</span>
+            <strong id="hotkey" data-i18n="common.checking">检查中</strong>
+          </article>
+        </div>
+      </details>
+
+      <section id="model-service-card" class="card model-service-card" data-pane="models">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow" data-i18n="models.eyebrow">可选模型接入</p>
+            <h2 data-i18n="models.title">连接本机 Magpie</h2>
+            <p class="copy" data-i18n="models.body">Magpie 不是默认依赖，也不会随 Freefall 安装。只有你在这里主动检测并启用时，Freefall 才会读取本机网关并把它设为规划模型；没装 Magpie 时仍可使用原有模型服务。</p>
+          </div>
+          <span class="phase" data-i18n="models.optional">可选，不随应用安装</span>
+        </div>
+        <div class="advanced-grid model-service-grid">
+          <label>
+            <span data-i18n="models.gateway">本机网关</span>
+            <input id="magpie-gateway" type="url" value="http://127.0.0.1:3425/v1" spellcheck="false" autocomplete="off" />
+          </label>
+          <label>
+            <span data-i18n="models.modelLabel">规划模型</span>
+            <select id="magpie-model" disabled>
+              <option value="" data-i18n="models.modelPlaceholder">请先检测本机 Magpie</option>
+            </select>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="magpie-detect" data-i18n="models.detect">检测 Magpie</button>
+          <button id="magpie-apply" class="primary" disabled data-i18n="models.apply">设为默认规划模型</button>
+        </div>
+        <p id="magpie-result" class="result" aria-live="polite"></p>
+        <p class="copy" data-i18n="models.restart">保存后需重启 Freefall brain 才会生效；检测失败或未启用时不会修改现有配置。</p>
+      </section>
+
+      <section class="card settings-card" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="settings.group.appearance">外观与语言</p>
+          <h2 data-i18n="settings.language.title">选择界面语言</h2>
+          <p class="copy" data-i18n="settings.language.body">更改会立即应用到导航、按钮、状态和提示。</p>
+        </div>
+        <label class="language-setting">
+          <span data-i18n="settings.language.label">显示语言</span>
+          <select id="language-select">
+            <option value="system" data-i18n="settings.language.system">跟随系统</option>
+            <option value="zh-CN" data-i18n="settings.language.zhCN">简体中文</option>
+            <option value="en-US" data-i18n="settings.language.enUS">English</option>
+          </select>
+        </label>
+        <p id="language-resolved" class="muted"></p>
+      </section>
+
+      <footer>
+        <span data-i18n="footer.tagline">Freefall · 清楚授权，随时停止，历史自动脱敏</span>
+        <button id="quit" class="ghost" data-i18n="footer.quit">退出 Freefall</button>
+      </footer>
+        </div>
+    </main>
+    </div>
+    <div id="nav-tooltip" class="nav-tooltip" role="tooltip" hidden></div>
+    <script src="i18n-catalog.js"></script>
+    <script src="i18n.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
