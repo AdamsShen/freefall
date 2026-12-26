@@ -1,0 +1,2462 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+
+use history::{HistoryStore, ReplayRequest, TaskRecord};
+use runtime::{
+    AppSnapshot, BackendEvent, Clock, ControllerClient, ControllerWorker, EventSink, FeatureFlags, NoopEventSink,
+    SystemClock,
+};
+use session::SessionClient;
+use speech::SpeechSettings;
+
+mod annotation_store;
+mod audio;
+#[cfg(windows)]
+mod audio_win;
+mod credentials;
+mod history;
+mod hotkey;
+mod live;
+#[cfg(windows)]
+mod model_service;
+#[cfg(windows)]
+mod overlay_native;
+mod rich_overlay;
+mod runtime;
+mod session;
+mod speech;
+#[cfg(test)]
+mod testing;
+mod webview2;
+
+const HOTKEY: &str = "ctrl+shift+space";
+const EVENT_NAME: &str = "freefall-backend-event";
+
+#[derive(Clone)]
+struct AppState {
+    controller: ControllerClient,
+    session: SessionClient,
+    annotation_path: PathBuf,
+}
+
+struct TauriEventSink(AppHandle);
+
+impl EventSink for TauriEventSink {
+    fn publish(&self, event: BackendEvent) {
+        let _ = self.0.emit(EVENT_NAME, event);
+    }
+}
+
+#[tauri::command]
+fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.snapshot()
+}
+
+#[tauri::command]
+fn request_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.request_consent()
+}
+
+#[tauri::command]
+fn approve_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.approve_consent()
+}
+
+#[tauri::command]
+fn deny_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.deny_consent()
+}
+
+#[tauri::command]
+fn request_drive_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.request_drive_consent()
+}
+
+#[tauri::command]
+fn approve_drive_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.approve_drive_consent()
+}
+
+#[tauri::command]
+fn deny_drive_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.deny_drive_consent()
+}
+
+#[tauri::command]
+fn history_list(state: State<'_, AppState>, query: String) -> Result<Vec<TaskRecord>, String> {
+    state.controller.require_feature(|features| features.history_v2)?;
+    state.controller.history_list(query)
+}
+
+#[tauri::command]
+fn history_replay(state: State<'_, AppState>, task_id: String) -> Result<ReplayRequest, String> {
+    state.controller.require_feature(|features| features.history_v2)?;
+    let request = state.controller.history_replay(task_id)?;
+    if !state.controller.snapshot()?.connected {
+        return Err("connect to a Dry-run session before replaying".into());
+    }
+    state.session.submit_replay(&request.text)?;
+    Ok(request)
+}
+
+#[tauri::command]
+fn history_log(state: State<'_, AppState>, task_id: String) -> Result<String, String> {
+    state.controller.require_feature(|features| features.history_v2)?;
+    state.controller.history_log(task_id)
+}
+
+#[tauri::command]
+fn live_start(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.require_feature(|features| features.live_duplex)?;
+    if !state.controller.snapshot()?.connected {
+        return Err("connect to a brain first".into());
+    }
+    let snapshot = state.controller.live_start()?;
+    if live_start_reaches_session(&snapshot)
+        && let Err(error) = state.session.live_start(None, snapshot.live.generation)
+    {
+        let _ = state.controller.live_disconnected(error.clone());
+        return Err(error);
+    }
+    Ok(snapshot)
+}
+
+fn live_start_reaches_session(snapshot: &AppSnapshot) -> bool {
+    snapshot.live_consented
+}
+
+fn live_stop_reaches_session(previous: &AppSnapshot) -> bool {
+    !matches!(
+        previous.live.phase,
+        live::LivePhase::AwaitingConsent | live::LivePhase::Off | live::LivePhase::Failed
+    )
+}
+
+#[tauri::command]
+fn live_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.require_feature(|features| features.live_duplex)?;
+    if !state.controller.snapshot()?.connected {
+        return Err("connect to a brain first".into());
+    }
+    let snapshot = state.controller.live_consent()?;
+    if let Err(error) = state.session.live_start(None, snapshot.live.generation) {
+        let _ = state.controller.live_disconnected(error.clone());
+        return Err(error);
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn live_stop(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.require_feature(|features| features.live_duplex)?;
+    let before = state.controller.snapshot()?;
+    let snapshot = state.controller.live_stop()?;
+    if live_stop_reaches_session(&before) {
+        let _ = state.session.live_stop(snapshot.live.generation);
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn set_speech_settings(state: State<'_, AppState>, settings: SpeechSettings) -> Result<AppSnapshot, String> {
+    state.controller.set_speech_settings(settings)
+}
+
+#[tauri::command]
+fn set_speech_api_key(state: State<'_, AppState>, api_key: String) -> Result<AppSnapshot, String> {
+    state.controller.set_speech_api_key(api_key)
+}
+
+#[tauri::command]
+fn clear_speech_api_key(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.clear_speech_api_key()
+}
+
+#[tauri::command]
+fn speech_test(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.speech_test()
+}
+
+#[tauri::command]
+fn speech_stop(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.speech_stop()
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn magpie_models(gateway: String) -> Result<model_service::MagpieModels, String> {
+    model_service::inspect(&gateway)
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn configure_magpie(gateway: String, model: String) -> Result<model_service::MagpieConfiguration, String> {
+    model_service::configure(&gateway, &model)
+}
+
+#[tauri::command]
+fn connect_session(
+    state: State<'_, AppState>,
+    url: String,
+    mode: String,
+    private: Option<String>,
+) -> Result<(), String> {
+    let snapshot = state.controller.snapshot()?;
+    if !snapshot.consented {
+        return Err("approve screen and microphone access first".into());
+    }
+    if mode == "drive" && !snapshot.drive_consented {
+        return Err("approve Drive control separately before connecting".into());
+    }
+    let private = private
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if mode == "background" && private.is_none() {
+        return Err("Background mode needs a target application".into());
+    }
+    state.session.connect(url, mode, private)
+}
+
+#[tauri::command]
+fn submit_text(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    let snapshot = state.controller.snapshot()?;
+    if !snapshot.connected {
+        return Err("not connected".into());
+    }
+    if !snapshot.consented || !snapshot.screen_shared {
+        return Err("screen sharing was not approved".into());
+    }
+    state.session.submit(text)
+}
+
+#[tauri::command]
+fn confirm_task(state: State<'_, AppState>, id: String, approved: bool) -> Result<(), String> {
+    state.session.confirm(id, approved)
+}
+
+#[tauri::command]
+fn stop_task(state: State<'_, AppState>) -> Result<(), String> {
+    state.controller.live_stop()?;
+    state.session.stop()
+}
+
+#[tauri::command]
+fn set_model_sees_drawings(state: State<'_, AppState>, visible: bool) -> Result<AppSnapshot, String> {
+    state.controller.require_feature(|features| features.rich_overlay)?;
+    state.controller.set_drawing_visibility(visible)
+}
+
+#[tauri::command]
+fn clear_overlay(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.require_feature(|features| features.rich_overlay)?;
+    overlay_native::clear();
+    let _ = state.session.draw_event("cleared", Vec::new());
+    let _ = state.controller.log("overlay_local_action", "cleared:user");
+    state.controller.snapshot()
+}
+
+#[tauri::command]
+fn pause_overlay(state: State<'_, AppState>, paused: bool) -> Result<AppSnapshot, String> {
+    state.controller.require_feature(|features| features.rich_overlay)?;
+    if overlay_native::set_paused(paused)? {
+        let kind = if paused { "paused" } else { "resumed" };
+        let _ = state.session.draw_event(kind, Vec::new());
+        let _ = state.controller.log("overlay_local_action", format!("{kind}:user"));
+    }
+    state.controller.snapshot()
+}
+
+#[tauri::command]
+fn save_overlay_annotations(state: State<'_, AppState>) -> Result<usize, String> {
+    state.controller.require_feature(|features| features.rich_overlay)?;
+    let saved = overlay_native::saved_snapshot()?;
+    let count = annotation_store::save(&state.annotation_path, &saved)?;
+    let _ = state
+        .controller
+        .log("overlay_annotations_saved", format!("items={count}"));
+    Ok(count)
+}
+
+#[tauri::command]
+fn restore_overlay_annotations(state: State<'_, AppState>) -> Result<usize, String> {
+    state.controller.require_feature(|features| features.rich_overlay)?;
+    let saved = annotation_store::load(&state.annotation_path)?;
+    let count = overlay_native::restore_saved(&saved)?;
+    let _ = state.session.draw_event("restored", Vec::new());
+    let _ = state
+        .controller
+        .log("overlay_annotations_restored", format!("items={count}"));
+    Ok(count)
+}
+
+#[tauri::command]
+fn clear_saved_overlay_annotations(state: State<'_, AppState>) -> Result<bool, String> {
+    state.controller.require_feature(|features| features.rich_overlay)?;
+    let cleared = annotation_store::clear(&state.annotation_path)?;
+    if cleared {
+        let _ = state.controller.log("overlay_annotations_cleared_saved", "user");
+    }
+    Ok(cleared)
+}
+
+#[tauri::command]
+fn lesson_previous(state: State<'_, AppState>) -> Result<(), String> {
+    state.controller.require_feature(|features| features.rich_overlay)?;
+    state.session.lesson_previous()
+}
+
+#[tauri::command]
+fn lesson_next(state: State<'_, AppState>) -> Result<(), String> {
+    state.controller.require_feature(|features| features.rich_overlay)?;
+    state.session.lesson_next()
+}
+
+#[tauri::command]
+fn poc_report(state: State<'_, AppState>, name: String, passed: bool, detail: String) -> Result<(), String> {
+    state.controller.log(
+        if passed { "poc_check_passed" } else { "poc_check_failed" },
+        format!("{name}: {detail}"),
+    )
+}
+
+#[tauri::command]
+fn finish_poc(app: AppHandle, state: State<'_, AppState>, code: i32) {
+    let _ = state.controller.log("poc_finish", format!("code={code}"));
+    app.exit(code);
+}
+
+fn show_main_window(app: &AppHandle, state: &AppState, autotest: bool) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("main") {
+        window.show()?;
+        window.set_focus()?;
+        return Ok(());
+    }
+    let url = if autotest {
+        WebviewUrl::App("index.html?autotest=1".into())
+    } else {
+        WebviewUrl::App("index.html".into())
+    };
+    WebviewWindowBuilder::new(app, "main", url)
+        .title("Freefall")
+        .inner_size(900.0, 680.0)
+        .min_inner_size(640.0, 520.0)
+        .build()?;
+    let _ = state
+        .controller
+        .log("window_created", format!("autotest={autotest}; created_on_demand=true"));
+    Ok(())
+}
+
+fn tray(app: &tauri::App, state: &AppState) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "打开 Freefall", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let icon = app
+        .default_window_icon()
+        .cloned()
+        .ok_or_else(|| tauri::Error::AssetNotFound("default window icon".into()))?;
+    TrayIconBuilder::with_id("freefall-poc")
+        .icon(icon)
+        .tooltip("Freefall")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => {
+                let state = app.state::<AppState>();
+                let _ = state.controller.log("tray_open", "menu");
+                if let Err(error) = show_main_window(app, &state, false) {
+                    let _ = state.controller.log("window_error", error.to_string());
+                }
+            }
+            "quit" => {
+                let state = app.state::<AppState>();
+                let _ = state.controller.log("tray_quit", "menu");
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                let state = app.state::<AppState>();
+                let _ = state.controller.log("tray_open", "left_click");
+                if let Err(error) = show_main_window(app, &state, false) {
+                    let _ = state.controller.log("window_error", error.to_string());
+                }
+            }
+        })
+        .build(app)?;
+    let _ = state.controller.set_tray_ready();
+    Ok(())
+}
+
+fn initial_snapshot(webview2_version: Option<String>, features: FeatureFlags) -> AppSnapshot {
+    AppSnapshot {
+        protocol_version: runtime::PROTOCOL_VERSION,
+        revision: 0,
+        startup_hidden: true,
+        tray_ready: false,
+        overlay_ready: false,
+        overlay_backend: "pending".into(),
+        hotkey_spec: HOTKEY.into(),
+        hotkey_down: false,
+        hotkey_presses: 0,
+        consent_required: false,
+        consented: false,
+        screen_shared: false,
+        drive_consent_required: false,
+        drive_consented: false,
+        live_consented: false,
+        audio_status: None,
+        phase: "starting".into(),
+        webview2_version,
+        features,
+        history_warning: None,
+        live: live::LiveSession::default().ui(),
+        speech: speech::SpeechUi::default(),
+        connected: false,
+        session_error: None,
+        pending_confirm: None,
+        model_sees_drawings: false,
+        teaching: session::TeachingUi::default(),
+    }
+}
+
+#[cfg(debug_assertions)]
+fn start_capture_gate(app: AppHandle, controller: runtime::ControllerClient) {
+    let watchdog = app.clone();
+    let watchdog_controller = controller.clone();
+    thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_secs(60));
+        let _ = watchdog_controller.log("capture_gate", "timed out");
+        watchdog.exit(2);
+    });
+    thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            use freefall_client_core::backend::Capture;
+            use freefall_client_core::privacy::CapturePlan;
+            use freefall_windows::win::capture::WinCapture;
+
+            let stage = |name: &str| {
+                let _ = controller.log("capture_gate_stage", name);
+            };
+            stage("init");
+            freefall_windows::win::init()?;
+            overlay_native::set_capture_policy(true, false)?;
+            thread::sleep(std::time::Duration::from_millis(350));
+            let mut capture = WinCapture::new(None)?;
+            stage("capture_ready");
+            let bounds = capture.display_bounds(1).ok_or("display 1 is missing")?;
+            let plan = CapturePlan {
+                region: bounds,
+                keep: None,
+                windows: None,
+                hide: Vec::new(),
+                hide_password_managers: false,
+            };
+            let left = bounds[0] as i32 + 120;
+            let top = bounds[1] as i32 + 120;
+            if !overlay_native::show_line(&format!("highlight {left} {top} 240 120"), &[])? {
+                return Err("overlay refused the capture-gate drawing".into());
+            }
+            let answer = freefall_protocol::InkDraw {
+                shape: freefall_protocol::InkShape::Answer,
+                params: serde_json::json!({
+                    "id": "capture-gate-answer",
+                    "x": left + 420,
+                    "y": top + 150,
+                    "w": 900,
+                    "h": 560,
+                    "title": "Freefall 答案",
+                    "blocks": [
+                        {"kind": "heading", "text": "Rich overlay 验证"},
+                        {"kind": "paragraph", "text": "Direct2D / DirectWrite 中文与 English 抗锯齿文字"},
+                        {"kind": "list", "items": ["透明卡片", "稳定布局"]},
+                        {"kind": "code", "text": "cargo test --windows-app"}
+                    ]
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+                color: None,
+                ttl_ms: None,
+            };
+            if !overlay_native::apply_draw(&answer)? {
+                return Err("overlay refused the capture-gate answer card".into());
+            }
+            stage("drawings_shown");
+            thread::sleep(std::time::Duration::from_millis(350));
+            let allowed = capture.grab(1, &plan)?;
+            stage("allowed_captured");
+
+            let old_start = overlay_native::renderer_start_generation();
+            overlay_native::force_renderer_panic()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while overlay_native::renderer_start_generation() <= old_start && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if overlay_native::renderer_start_generation() <= old_start {
+                return Err("overlay render thread did not restart after panic".into());
+            }
+            stage("panic_restarted");
+            thread::sleep(std::time::Duration::from_millis(350));
+            if !overlay_native::drawing_window_visible() {
+                return Err("restarted render thread did not repaint its scene".into());
+            }
+            capture.invalidate();
+            let panic_recovered = capture.grab(1, &plan)?;
+            stage("panic_captured");
+
+            let old_recovery = overlay_native::renderer_recovery_generation();
+            overlay_native::force_renderer_recovery()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while overlay_native::renderer_recovery_generation() <= old_recovery && std::time::Instant::now() < deadline
+            {
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if overlay_native::renderer_recovery_generation() <= old_recovery {
+                return Err("overlay renderer did not rebuild".into());
+            }
+            stage("renderer_rebuilt");
+            thread::sleep(std::time::Duration::from_millis(350));
+            if !overlay_native::drawing_window_visible() {
+                return Err("rebuilt drawing layer did not repaint its scene".into());
+            }
+            stage("recovery_invalidate_begin");
+            capture.invalidate();
+            stage("recovery_invalidate_done");
+            let recovered = capture.grab(1, &plan)?;
+            stage("recovery_captured");
+
+            overlay_native::clear();
+            thread::sleep(std::time::Duration::from_millis(350));
+            if overlay_native::has_content() {
+                return Err("overlay scene still has content after clear".into());
+            }
+            if overlay_native::drawing_window_visible() {
+                return Err("drawing window is still visible after clear".into());
+            }
+            capture.invalidate();
+            let cleared = capture.grab(1, &plan)?;
+            stage("clear_captured");
+
+            overlay_native::set_capture_policy(false, false)?;
+            thread::sleep(std::time::Duration::from_millis(350));
+            overlay_native::show_line(&format!("highlight {left} {top} 240 120"), &[])?;
+            thread::sleep(std::time::Duration::from_millis(350));
+            let excluded = capture.grab(1, &plan)?;
+            stage("excluded_captured");
+
+            overlay_native::set_capture_policy(true, true)?;
+            thread::sleep(std::time::Duration::from_millis(350));
+            let private = capture.grab(1, &plan)?;
+            stage("private_captured");
+
+            let directory = std::env::var_os("FREEFALL_CAPTURE_GATE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("target")
+                        .join("capture-gate")
+                });
+            std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+            std::fs::write(directory.join("allowed-with-drawing.jpg"), allowed.jpeg)
+                .map_err(|error| error.to_string())?;
+            std::fs::write(directory.join("allowed-after-panic.jpg"), panic_recovered.jpeg)
+                .map_err(|error| error.to_string())?;
+            std::fs::write(directory.join("allowed-after-recovery.jpg"), recovered.jpeg)
+                .map_err(|error| error.to_string())?;
+            std::fs::write(directory.join("allowed-after-clear.jpg"), cleared.jpeg)
+                .map_err(|error| error.to_string())?;
+            std::fs::write(directory.join("excluded-with-drawing.jpg"), excluded.jpeg)
+                .map_err(|error| error.to_string())?;
+            std::fs::write(directory.join("private-with-drawing.jpg"), private.jpeg)
+                .map_err(|error| error.to_string())?;
+            stage("frames_written");
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                let _ = controller.log("capture_gate", "frames_written");
+                app.exit(0);
+            }
+            Err(error) => {
+                let _ = controller.log("capture_gate", error);
+                app.exit(1);
+            }
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+struct InteractionRestore {
+    cursor: windows::Win32::Foundation::POINT,
+    foreground: windows::Win32::Foundation::HWND,
+}
+
+#[cfg(debug_assertions)]
+static INTERACTION_PROBE_CLICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(debug_assertions)]
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let result = (|| {
+            let handle = GetClipboardData(13).ok()?;
+            let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let size = GlobalSize(hglobal);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() || size < 2 {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(ptr, size / 2);
+            let len = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..len]);
+            let _ = GlobalUnlock(hglobal);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(debug_assertions)]
+fn set_clipboard_text(text: &str) {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let pointer = GlobalLock(handle);
+            if !pointer.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), pointer.cast::<u8>(), bytes);
+                let _ = GlobalUnlock(handle);
+                let _ = SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(handle.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+#[cfg(debug_assertions)]
+struct ClipboardRestore(Option<String>);
+
+#[cfg(debug_assertions)]
+impl Drop for ClipboardRestore {
+    fn drop(&mut self) {
+        if let Some(text) = &self.0 {
+            set_clipboard_text(text);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+struct InteractionProbe(windows::Win32::Foundation::HWND);
+
+#[cfg(debug_assertions)]
+impl Drop for InteractionProbe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+unsafe extern "system" fn interaction_probe_window_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP {
+        INTERACTION_PROBE_CLICKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(debug_assertions)]
+fn interaction_probe(x: i32, y: i32, width: i32, height: i32) -> Result<InteractionProbe, String> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    let instance = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(interaction_probe_window_proc),
+        hInstance: instance.into(),
+        lpszClassName: windows::core::w!("FreefallInteractionProbe"),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            windows::core::w!("FreefallInteractionProbe"),
+            windows::core::w!("Freefall interaction probe"),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .map_err(|error| format!("interaction gate: probe window: {error}"))?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Ok(InteractionProbe(hwnd))
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for InteractionRestore {
+    fn drop(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetCursorPos, SetForegroundWindow};
+        unsafe {
+            let _ = SetCursorPos(self.cursor.x, self.cursor.y);
+            if !self.foreground.0.is_null() && GetForegroundWindow() != self.foreground {
+                let _ = SetForegroundWindow(self.foreground);
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn send_mouse(
+    records: &[(i32, i32, windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS)],
+) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, SendInput};
+    let inputs: Vec<INPUT> = records
+        .iter()
+        .map(|(dx, dy, flags)| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: *dx,
+                    dy: *dy,
+                    mouseData: 0,
+                    dwFlags: *flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })
+        .collect();
+    let accepted = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    (accepted as usize == inputs.len())
+        .then_some(())
+        .ok_or_else(|| format!("interaction gate: SendInput accepted {accepted} of {}", inputs.len()))
+}
+
+#[cfg(debug_assertions)]
+fn move_and_notify_mouse(x: i32, y: i32) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE;
+    use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    unsafe { SetCursorPos(x, y) }.map_err(|error| format!("interaction gate: cursor move: {error}"))?;
+    thread::sleep(Duration::from_millis(20));
+    send_mouse(&[(1, 0, MOUSEEVENTF_MOVE), (-1, 0, MOUSEEVENTF_MOVE)])
+}
+
+#[cfg(debug_assertions)]
+fn wait_for_interaction(condition: impl Fn() -> bool, label: &str) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!("interaction gate: timed out waiting for {label}"))
+}
+
+#[cfg(debug_assertions)]
+fn wait_for_interaction_with_messages(condition: impl Fn() -> bool, label: &str) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if condition() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!("interaction gate: timed out waiting for {label}"))
+}
+
+#[cfg(debug_assertions)]
+fn start_interaction_gate(app: AppHandle, controller: runtime::ControllerClient, probe: isize) {
+    let watchdog = app.clone();
+    let watchdog_controller = controller.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(30));
+        let _ = watchdog_controller.log("interaction_gate", "timed out");
+        watchdog.exit(2);
+    });
+    thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetCursorPos, GetForegroundWindow, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+
+            freefall_windows::win::init()?;
+            let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+            let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+            let left = (width - 420).max(160) / 4;
+            let top = (height - 220).max(160) / 4;
+            let card = freefall_protocol::InkDraw {
+                shape: freefall_protocol::InkShape::Card,
+                params: serde_json::json!({
+                    "id": "interaction-gate-card",
+                    "x": left,
+                    "y": top,
+                    "w": 420,
+                    "h": 220,
+                    "title": "Interaction gate",
+                    "blocks": [
+                        {"kind": "paragraph", "text": "Outside points pass through; only this card consumes clicks."}
+                    ]
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+                color: None,
+                ttl_ms: None,
+            };
+            if !overlay_native::apply_draw(&card)? {
+                return Err("interaction gate: card was not accepted".into());
+            }
+            thread::sleep(Duration::from_millis(450));
+            if !overlay_native::drawing_window_visible() {
+                return Err("interaction gate: drawing window is not visible".into());
+            }
+            let handles = overlay_native::interaction_window_handles();
+            if handles[0] == 0 || handles[1] == 0 {
+                return Err("interaction gate: overlay handles are missing".into());
+            }
+            let (copy_x, copy_y) = overlay_native::interaction_centers()
+                .into_iter()
+                .find(|(action, _, _)| action == "copy")
+                .map(|(_, x, y)| (x, y))
+                .ok_or("interaction gate: copy hit region is missing")?;
+            let _clipboard_restore = ClipboardRestore(clipboard_text());
+            let mut cursor = POINT::default();
+            unsafe { GetCursorPos(&mut cursor) }.map_err(|error| format!("interaction gate: cursor read: {error}"))?;
+            let _restore = InteractionRestore {
+                cursor,
+                foreground: unsafe { GetForegroundWindow() },
+            };
+            let outside_x = left - 40;
+            let outside_y = top + 20;
+            if probe == 0 {
+                return Err("interaction gate: native probe is missing".into());
+            }
+            move_and_notify_mouse(outside_x, outside_y)?;
+            wait_for_interaction(overlay_native::draw_window_is_transparent, "default transparent style")?;
+            let foreground = unsafe { GetForegroundWindow() };
+            let probe_clicks = INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst);
+            let actions = overlay_native::action_generation();
+            send_mouse(&[(0, 0, MOUSEEVENTF_LEFTDOWN), (0, 0, MOUSEEVENTF_LEFTUP)])?;
+            if let Err(error) = wait_for_interaction_with_messages(
+                || {
+                    INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst) > probe_clicks
+                        && overlay_native::action_generation() == actions
+                        && unsafe { GetForegroundWindow() == foreground }
+                },
+                "click through to the native window below",
+            ) {
+                return Err(format!(
+                    "{error}; probe_clicks={}->{}; actions={}->{}; foreground_stable={}; transparent={}",
+                    probe_clicks,
+                    INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst),
+                    actions,
+                    overlay_native::action_generation(),
+                    unsafe { GetForegroundWindow() == foreground },
+                    overlay_native::draw_window_is_transparent()
+                ));
+            }
+            let _ = controller.log("interaction_gate", "outside_click_reached_native_window");
+
+            let body_x = left + 210;
+            let body_y = top + 110;
+            move_and_notify_mouse(body_x, body_y)?;
+            wait_for_interaction(
+                overlay_native::draw_window_is_transparent,
+                "card body transparent style",
+            )?;
+            let foreground = unsafe { GetForegroundWindow() };
+            let probe_clicks = INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst);
+            let actions = overlay_native::action_generation();
+            send_mouse(&[(0, 0, MOUSEEVENTF_LEFTDOWN), (0, 0, MOUSEEVENTF_LEFTUP)])?;
+            wait_for_interaction_with_messages(
+                || {
+                    INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst) > probe_clicks
+                        && overlay_native::action_generation() == actions
+                        && unsafe { GetForegroundWindow() == foreground }
+                },
+                "card body click through",
+            )?;
+            let _ = controller.log("interaction_gate", "card_body_click_reached_native_window");
+
+            move_and_notify_mouse(copy_x, copy_y)?;
+            wait_for_interaction(
+                || !overlay_native::draw_window_is_transparent(),
+                "registered button hit",
+            )?;
+            let _ = controller.log("interaction_gate", "registered_button_hit");
+
+            let probe_clicks = INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst);
+            let actions = overlay_native::action_generation();
+            send_mouse(&[(0, 0, MOUSEEVENTF_LEFTDOWN), (0, 0, MOUSEEVENTF_LEFTUP)])?;
+            wait_for_interaction_with_messages(
+                || {
+                    clipboard_text().is_some_and(|text| {
+                        text.contains("Interaction gate")
+                            && text.contains("Outside points pass through; only this card consumes clicks.")
+                    }) && overlay_native::action_generation() == actions
+                        && INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst) == probe_clicks
+                        && unsafe { GetForegroundWindow() == foreground }
+                },
+                "copy button clipboard write without focus change",
+            )?;
+            let _ = controller.log("interaction_gate", "copy_button_copied_without_focus_change");
+
+            move_and_notify_mouse(outside_x, outside_y)?;
+            wait_for_interaction(overlay_native::draw_window_is_transparent, "pass-through restoration")?;
+            let probe_clicks = INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst);
+            send_mouse(&[(0, 0, MOUSEEVENTF_LEFTDOWN), (0, 0, MOUSEEVENTF_LEFTUP)])?;
+            wait_for_interaction_with_messages(
+                || INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst) > probe_clicks,
+                "restored click through",
+            )?;
+            let _ = controller.log("interaction_gate", "pass_through_restored");
+
+            let (dismiss_x, dismiss_y) = overlay_native::interaction_centers()
+                .into_iter()
+                .find(|(action, _, _)| action == "dismiss")
+                .map(|(_, x, y)| (x, y))
+                .ok_or("interaction gate: dismiss hit region is missing")?;
+            move_and_notify_mouse(dismiss_x, dismiss_y)?;
+            wait_for_interaction(
+                || !overlay_native::draw_window_is_transparent(),
+                "registered dismiss hit",
+            )?;
+            let probe_clicks = INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst);
+            let actions = overlay_native::action_generation();
+            send_mouse(&[(0, 0, MOUSEEVENTF_LEFTDOWN), (0, 0, MOUSEEVENTF_LEFTUP)])?;
+            wait_for_interaction_with_messages(
+                || {
+                    overlay_native::action_generation() > actions
+                        && INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst) == probe_clicks
+                        && unsafe { GetForegroundWindow() == foreground }
+                },
+                "dismiss action without focus change",
+            )?;
+            let _ = controller.log("interaction_gate", "dismiss_button_reported_without_focus_change");
+            overlay_native::clear();
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                let _ = controller.log("interaction_gate", "passed");
+                app.exit(0);
+            }
+            Err(error) => {
+                let _ = controller.log("interaction_gate", error);
+                app.exit(1);
+            }
+        }
+    });
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let webview2 = webview2::installed_version();
+    let feature_spec = std::env::var("FREEFALL_FEATURES").ok();
+    let (features, feature_error) = match FeatureFlags::parse(feature_spec.as_deref()) {
+        Ok(flags) => (flags, None),
+        Err(error) => (FeatureFlags::default(), Some(error)),
+    };
+    let initial = initial_snapshot(webview2.clone(), features);
+    let setup_args = args.clone();
+
+    let builder = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            request_consent,
+            approve_consent,
+            deny_consent,
+            request_drive_consent,
+            approve_drive_consent,
+            deny_drive_consent,
+            history_list,
+            history_replay,
+            history_log,
+            live_start,
+            live_consent,
+            live_stop,
+            set_speech_settings,
+            set_speech_api_key,
+            clear_speech_api_key,
+            speech_test,
+            speech_stop,
+            magpie_models,
+            configure_magpie,
+            connect_session,
+            submit_text,
+            confirm_task,
+            stop_task,
+            set_model_sees_drawings,
+            clear_overlay,
+            pause_overlay,
+            save_overlay_annotations,
+            restore_overlay_annotations,
+            clear_saved_overlay_annotations,
+            lesson_previous,
+            lesson_next,
+            poc_report,
+            finish_poc
+        ])
+        .setup(move |app| {
+            let log_path = std::env::var_os("FREEFALL_POC_LOG")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("freefall-tauri-poc.log"));
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let events: Arc<dyn EventSink> = Arc::new(TauriEventSink(app.handle().clone()));
+            let worker = ControllerWorker::start(
+                initial.clone(),
+                log_path,
+                HistoryStore::default_path(),
+                clock,
+                events,
+                audio::unavailable(),
+            )
+            .map_err(std::io::Error::other)?;
+            let controller = worker.client();
+            let session_worker = session::SessionWorker::start(controller.clone()).map_err(std::io::Error::other)?;
+            let session = session_worker.client();
+            let annotation_path = annotation_store::default_path();
+            app.manage(AppState {
+                controller: controller.clone(),
+                session,
+                annotation_path,
+            });
+            if let Some(error) = &feature_error {
+                let _ = controller.log("features_refused", error);
+            }
+            let _ = controller.log(
+                "webview2_detected",
+                webview2.clone().unwrap_or_else(|| "missing".into()),
+            );
+            let _ = controller.log(
+                "startup_hidden",
+                format!("hidden_probe={}", setup_args.iter().any(|arg| arg == "--hidden-probe")),
+            );
+            #[cfg(debug_assertions)]
+            let interaction_gate = setup_args.iter().any(|arg| arg == "--interaction-gate");
+            #[cfg(debug_assertions)]
+            let interaction_probe_handle = if interaction_gate {
+                use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+                let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+                let left = (width - 420).max(160) / 4;
+                let top = (height - 220).max(160) / 4;
+                let probe = interaction_probe(left - 100, top - 20, 620, 300)?;
+                let handle = probe.0.0 as isize;
+                use windows::Win32::Foundation::POINT;
+                use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+                use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+                let mut cursor = POINT::default();
+                unsafe { GetCursorPos(&mut cursor) }
+                    .map_err(|error| format!("interaction gate: cursor read: {error}"))?;
+                thread::sleep(Duration::from_millis(80));
+                move_and_notify_mouse(left - 50, top + 30)?;
+                let clicks = INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst);
+                send_mouse(&[(0, 0, MOUSEEVENTF_LEFTDOWN), (0, 0, MOUSEEVENTF_LEFTUP)])?;
+                wait_for_interaction_with_messages(
+                    || INTERACTION_PROBE_CLICKS.load(std::sync::atomic::Ordering::SeqCst) > clicks,
+                    "native probe self-test",
+                )?;
+                let _ = unsafe { SetCursorPos(cursor.x, cursor.y) };
+                std::mem::forget(probe);
+                handle
+            } else {
+                0
+            };
+
+            if features.rich_overlay {
+                overlay_native::start()?;
+                let _ = controller.set_overlay_ready();
+            } else {
+                let _ = controller.log("overlay_disabled", "feature=rich_overlay");
+            }
+            hotkey::spawn(controller.clone(), HOTKEY)?;
+            tray(app, &app.state::<AppState>())?;
+
+            let selftest = setup_args.iter().any(|arg| arg == "--self-test");
+            #[cfg(debug_assertions)]
+            let capture_gate = setup_args.iter().any(|arg| arg == "--capture-gate");
+            let hidden_probe = setup_args.iter().any(|arg| arg == "--hidden-probe");
+            let show = setup_args.iter().any(|arg| arg == "--show");
+            if selftest || show {
+                show_main_window(app.handle(), &app.state::<AppState>(), selftest)?;
+            }
+            #[cfg(debug_assertions)]
+            if capture_gate {
+                start_capture_gate(app.handle().clone(), controller.clone());
+            }
+            #[cfg(debug_assertions)]
+            if interaction_gate {
+                start_interaction_gate(app.handle().clone(), controller.clone(), interaction_probe_handle);
+            }
+            if hidden_probe {
+                let handle = app.handle().clone();
+                let controller = controller.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(3));
+                    let _ = controller.log("hidden_probe_complete", "no_window_created=true");
+                    handle.exit(0);
+                });
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+                let _ = window
+                    .app_handle()
+                    .state::<AppState>()
+                    .controller
+                    .log("window_hidden", "close_to_tray");
+            }
+        });
+
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("failed to build Freefall");
+    app.run(|app, event| {
+        if matches!(event, RunEvent::Exit) {
+            let state = app.state::<AppState>();
+            let exit_controller = state.controller.clone();
+            let exit_session = state.session.clone();
+            let _ = exit_controller.log("app_exit", "event_loop_stopped");
+            let _ = exit_session.shutdown();
+            let _ = exit_controller.shutdown();
+        }
+    });
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use freefall_client_core::host::HostEvent;
+    use freefall_protocol::{ClockReport, CommandResult, Commands, TaskId, WireCommand};
+    use runtime::{ConfirmPrompt, ControllerClient};
+
+    #[derive(Default)]
+    struct FakeSink(Mutex<Vec<BackendEvent>>);
+
+    impl EventSink for FakeSink {
+        fn publish(&self, event: BackendEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    static NEXT_HARNESS: AtomicU64 = AtomicU64::new(1);
+
+    fn audio_factory() -> crate::audio::AudioFactory {
+        Arc::new(|| Ok(Box::new(crate::testing::FakeAudioDevice::default())))
+    }
+
+    fn process_metrics() -> (usize, u32, u32) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessHandleCount};
+
+        unsafe {
+            let process = GetCurrentProcess();
+            let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+            memory.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let _ = GetProcessMemoryInfo(
+                process,
+                (&mut memory as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+                memory.cb,
+            );
+            let mut handles = 0u32;
+            let _ = GetProcessHandleCount(process, &mut handles);
+
+            let current_pid = GetCurrentProcessId();
+            let mut threads = 0u32;
+            if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) {
+                let mut entry = THREADENTRY32 {
+                    dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                    ..Default::default()
+                };
+                if Thread32First(snapshot, &mut entry).is_ok() {
+                    loop {
+                        if entry.th32OwnerProcessID == current_pid {
+                            threads = threads.saturating_add(1);
+                        }
+                        if Thread32Next(snapshot, &mut entry).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snapshot);
+            }
+            (memory.PrivateUsage, handles, threads)
+        }
+    }
+
+    struct Harness {
+        client: ControllerClient,
+        worker: Option<ControllerWorker>,
+        sink: Arc<FakeSink>,
+        log: PathBuf,
+        history: PathBuf,
+    }
+
+    impl Harness {
+        fn new(features: FeatureFlags) -> Self {
+            let sink = Arc::new(FakeSink::default());
+            let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+            let directory = std::env::temp_dir().join(format!("freefall-controller-{}-{sequence}", std::process::id()));
+            let log = directory.join("controller.log");
+            let history = directory.join("history.json");
+            let worker = ControllerWorker::start(
+                initial_snapshot(Some("test-webview".into()), features),
+                log.clone(),
+                history.clone(),
+                Arc::new(crate::testing::FakeClock::new(42)),
+                sink.clone(),
+                audio_factory(),
+            )
+            .unwrap();
+            let client = worker.client();
+            Self {
+                client,
+                worker: Some(worker),
+                sink,
+                log,
+                history,
+            }
+        }
+
+        fn finish(mut self) {
+            self.worker.take().unwrap().shutdown().unwrap();
+            let _ = std::fs::remove_dir_all(self.log.parent().unwrap());
+        }
+
+        fn with_speech(features: FeatureFlags) -> (Self, Arc<crate::speech::test_support::RecordingState>) {
+            let state = Arc::new(crate::speech::test_support::RecordingState::default());
+            let sink = Arc::new(FakeSink::default());
+            let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+            let directory =
+                std::env::temp_dir().join(format!("freefall-speech-controller-{}-{sequence}", std::process::id()));
+            let log = directory.join("controller.log");
+            let history = directory.join("history.json");
+            let worker = ControllerWorker::start_with_speech_factory(
+                initial_snapshot(Some("test-webview".into()), features),
+                log.clone(),
+                history.clone(),
+                Arc::new(crate::testing::FakeClock::new(42)),
+                sink.clone(),
+                audio_factory(),
+                crate::speech::test_support::recording_factory(state.clone()),
+            )
+            .unwrap();
+            let client = worker.client();
+            (
+                Self {
+                    client,
+                    worker: Some(worker),
+                    sink,
+                    log,
+                    history,
+                },
+                state,
+            )
+        }
+    }
+
+    #[track_caller]
+    fn eventually(predicate: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if predicate() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("condition was not reached before timeout");
+    }
+
+    #[test]
+    fn reply_voice_is_off_by_default_and_does_not_create_an_engine() {
+        let (harness, state) = Harness::with_speech(FeatureFlags::default());
+        let snapshot = harness.client.snapshot().unwrap();
+        assert!(!snapshot.speech.enabled);
+        assert_eq!(snapshot.speech.status, "disabled");
+        harness.client.speech_say("SENTINEL-unread-answer").unwrap();
+        thread::sleep(Duration::from_millis(60));
+        assert!(state.spoken.lock().unwrap().is_empty());
+        assert_eq!(state.created.load(Ordering::SeqCst), 0);
+        assert!(
+            !std::fs::read_to_string(&harness.log)
+                .unwrap_or_default()
+                .contains("SENTINEL-unread-answer")
+        );
+        harness.finish();
+    }
+
+    #[test]
+    fn reply_voice_stops_for_hotkey_live_disable_and_disconnect() {
+        let (harness, state) = Harness::with_speech(FeatureFlags {
+            live_duplex: true,
+            ..FeatureFlags::default()
+        });
+        let enabled = harness
+            .client
+            .set_speech_settings(SpeechSettings {
+                enabled: true,
+                engine: speech::SpeechEngineKind::System,
+                voice: None,
+                rate: 0.5,
+            })
+            .unwrap();
+        assert!(enabled.speech.enabled);
+
+        harness.client.speech_say("first").unwrap();
+        eventually(|| !state.spoken.lock().unwrap().is_empty());
+        harness.client.speech_say("must-not-play-after-hotkey").unwrap();
+        harness.client.set_hotkey(true).unwrap();
+        eventually(|| state.stops.load(Ordering::SeqCst) >= 1);
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            !state
+                .spoken
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(text, _)| text == "must-not-play-after-hotkey")
+        );
+
+        harness.client.set_hotkey(false).unwrap();
+        let before_live = state.spoken.lock().unwrap().len();
+        harness.client.speech_say("stop-for-live").unwrap();
+        eventually(|| state.spoken.lock().unwrap().len() > before_live);
+        let stops = state.stops.load(Ordering::SeqCst);
+        harness.client.live_start().unwrap();
+        eventually(|| state.stops.load(Ordering::SeqCst) > stops);
+
+        let _ = harness.client.live_stop().unwrap();
+        harness.client.live_finish_stop().unwrap();
+        let before_disable = state.spoken.lock().unwrap().len();
+        harness.client.speech_say("stop-when-disabled").unwrap();
+        eventually(|| state.spoken.lock().unwrap().len() > before_disable);
+        let stops = state.stops.load(Ordering::SeqCst);
+        let disabled = harness
+            .client
+            .set_speech_settings(SpeechSettings {
+                enabled: false,
+                engine: speech::SpeechEngineKind::System,
+                voice: None,
+                rate: 0.5,
+            })
+            .unwrap();
+        assert!(!disabled.speech.enabled);
+        eventually(|| state.stops.load(Ordering::SeqCst) > stops);
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(harness.client.snapshot().unwrap().speech.status, "disabled");
+
+        let _ = harness
+            .client
+            .set_speech_settings(SpeechSettings {
+                enabled: true,
+                engine: speech::SpeechEngineKind::System,
+                voice: None,
+                rate: 0.5,
+            })
+            .unwrap();
+        let before_disconnect = state.spoken.lock().unwrap().len();
+        harness.client.speech_say("stop-on-disconnect").unwrap();
+        eventually(|| state.spoken.lock().unwrap().len() > before_disconnect);
+        let stops = state.stops.load(Ordering::SeqCst);
+        harness
+            .client
+            .session_status(false, Some("test disconnect".into()))
+            .unwrap();
+        eventually(|| state.stops.load(Ordering::SeqCst) > stops);
+        harness.finish();
+    }
+
+    #[test]
+    fn reply_voice_text_is_not_persisted_in_settings_history_or_logs() {
+        let (harness, state) = Harness::with_speech(FeatureFlags {
+            history_v2: true,
+            ..FeatureFlags::default()
+        });
+        harness
+            .client
+            .set_speech_settings(SpeechSettings {
+                enabled: true,
+                engine: speech::SpeechEngineKind::System,
+                voice: None,
+                rate: 0.7,
+            })
+            .unwrap();
+        let marker = "SENTINEL-voice-only-7f4d";
+        harness.client.speech_say(marker).unwrap();
+        eventually(|| state.spoken.lock().unwrap().iter().any(|(text, _)| text == marker));
+        let log = harness.log.clone();
+        let history = harness.history.clone();
+        let speech = crate::speech::settings_path(&history);
+        let sink = harness.sink.clone();
+        let persisted = [log, history, speech]
+            .into_iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .collect::<Vec<_>>();
+        harness.finish();
+        for text in persisted {
+            assert!(!text.contains(marker));
+        }
+        assert!(
+            !sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| serde_json::to_string(event).unwrap().contains(marker))
+        );
+    }
+
+    #[test]
+    fn rejected_api_key_errors_never_echo_the_credential() {
+        let harness = Harness::new(FeatureFlags::default());
+        let marker = "SENTINEL-credential-73d1";
+        let before = harness.client.snapshot().unwrap();
+
+        let error = harness.client.set_speech_api_key(format!("{marker}\r\n")).unwrap_err();
+
+        assert_eq!(error, "API key format is invalid");
+        assert!(!error.contains(marker));
+        assert_eq!(
+            harness.client.snapshot().unwrap().speech.openai_configured,
+            before.speech.openai_configured
+        );
+        harness.finish();
+    }
+
+    #[test]
+    fn reply_voice_rejects_missing_voices_and_forwards_an_installed_selection() {
+        let (harness, state) = Harness::with_speech(FeatureFlags::default());
+        let before = harness.client.snapshot().unwrap();
+        assert!(!before.speech.voices.is_empty());
+        let invalid = harness
+            .client
+            .set_speech_settings(SpeechSettings {
+                enabled: true,
+                engine: speech::SpeechEngineKind::System,
+                voice: Some("missing-freefall-voice".into()),
+                rate: 0.5,
+            })
+            .unwrap_err();
+        assert!(invalid.contains("unavailable for this engine"));
+
+        let selected = before.speech.voices[0].id.clone();
+        let enabled = harness
+            .client
+            .set_speech_settings(SpeechSettings {
+                enabled: true,
+                engine: speech::SpeechEngineKind::System,
+                voice: Some(selected.clone()),
+                rate: 0.5,
+            })
+            .unwrap();
+        assert_eq!(enabled.speech.voice.as_deref(), Some(selected.as_str()));
+        assert_eq!(enabled.speech.voices.len(), before.speech.voices.len());
+        harness.client.speech_say("selected-voice").unwrap();
+        eventually(|| !state.voices.lock().unwrap().is_empty());
+        assert_eq!(
+            state.voices.lock().unwrap().last().unwrap().as_deref(),
+            Some(selected.as_str())
+        );
+        harness.finish();
+    }
+
+    #[test]
+    fn consent_state_is_owned_by_the_controller_and_published() {
+        let harness = Harness::new(FeatureFlags::default());
+        let before = harness.client.snapshot().unwrap();
+        assert!(!before.screen_shared);
+
+        let pending = harness.client.request_consent().unwrap();
+        assert!(pending.consent_required);
+        assert!(!pending.screen_shared);
+
+        let approved = harness.client.approve_consent().unwrap();
+        assert!(approved.consented && approved.screen_shared);
+        assert_eq!(approved.revision, pending.revision + 1);
+        let events = harness.sink.0.lock().unwrap();
+        assert_eq!(events.last().unwrap().kind, "consent_approved");
+        assert_eq!(events.last().unwrap().snapshot, approved);
+        drop(events);
+        harness.finish();
+    }
+
+    #[test]
+    fn requirements_are_independent_and_unknown_flags_fail_closed() {
+        let flags = FeatureFlags::parse(Some("live_duplex,history_v2")).unwrap();
+        assert!(flags.live_duplex && !flags.rich_overlay && flags.history_v2);
+        assert!(FeatureFlags::parse(Some("live_duplex,unknown")).is_err());
+        assert_eq!(FeatureFlags::parse(None).unwrap(), FeatureFlags::default());
+
+        let harness = Harness::new(flags);
+        assert!(harness.client.require_feature(|value| value.live_duplex).is_ok());
+        assert!(harness.client.require_feature(|value| value.rich_overlay).is_err());
+        harness.finish();
+    }
+
+    #[test]
+    fn disabled_live_and_history_are_inert_and_re_enabling_restores_prior_history() {
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("freefall-feature-toggle-{}-{sequence}", std::process::id()));
+        let log = directory.join("controller.log");
+        let history = directory.join("history.json");
+        let enabled = FeatureFlags {
+            live_duplex: true,
+            rich_overlay: false,
+            history_v2: true,
+        };
+
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, enabled),
+            log.clone(),
+            history.clone(),
+            Arc::new(crate::testing::FakeClock::new(10)),
+            Arc::new(FakeSink::default()),
+            audio_factory(),
+        )
+        .unwrap();
+        let client = worker.client();
+        client
+            .history_apply(HostEvent::Connected {
+                session: "kept-session".into(),
+                brain: "fake".into(),
+                disclosure: "test".into(),
+            })
+            .unwrap();
+        client
+            .history_apply(history_event_task(
+                1,
+                "done",
+                "history kept across feature disable",
+                vec![],
+            ))
+            .unwrap();
+        worker.shutdown().unwrap();
+        let saved_before = std::fs::read(&history).unwrap();
+
+        let opened = Arc::new(AtomicU64::new(0));
+        let opened_by_factory = opened.clone();
+        let factory: crate::audio::AudioFactory = Arc::new(move || {
+            opened_by_factory.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(crate::testing::FakeAudioDevice::default()))
+        });
+        let disabled = FeatureFlags::default();
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, disabled),
+            log.clone(),
+            history.clone(),
+            Arc::new(crate::testing::FakeClock::new(20)),
+            Arc::new(FakeSink::default()),
+            factory,
+        )
+        .unwrap();
+        let client = worker.client();
+        client
+            .history_apply(history_event_task(
+                2,
+                "done",
+                "must not reach disk while disabled",
+                vec![],
+            ))
+            .unwrap();
+        assert!(client.history_list("").unwrap().is_empty());
+        client.live_start().unwrap();
+        client.live_consent().unwrap();
+        client
+            .live_state(freefall_protocol::LiveState {
+                on: true,
+                provider: Some("disabled-fake".into()),
+                fps: Some(2.0),
+                audio_rate: Some(24_000),
+                error: None,
+            })
+            .unwrap();
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "disabled Live opened an audio backend"
+        );
+        worker.shutdown().unwrap();
+        assert_eq!(
+            std::fs::read(&history).unwrap(),
+            saved_before,
+            "disabled history modified the existing archive"
+        );
+
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, enabled),
+            log,
+            history,
+            Arc::new(crate::testing::FakeClock::new(30)),
+            Arc::new(FakeSink::default()),
+            audio_factory(),
+        )
+        .unwrap();
+        let restored = worker.client().history_list("").unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].title, "history kept across feature disable");
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn unconsented_live_never_reaches_the_session_worker() {
+        let mut snapshot = initial_snapshot(None, FeatureFlags::default());
+        snapshot.live_consented = false;
+        snapshot.live.phase = live::LivePhase::AwaitingConsent;
+        assert!(!live_start_reaches_session(&snapshot));
+        assert!(!live_stop_reaches_session(&snapshot));
+
+        snapshot.live_consented = true;
+        snapshot.live.phase = live::LivePhase::Starting;
+        assert!(live_start_reaches_session(&snapshot));
+        assert!(live_stop_reaches_session(&snapshot));
+
+        snapshot.live.phase = live::LivePhase::SilentObserving;
+        assert!(live_stop_reaches_session(&snapshot));
+    }
+
+    fn history_event_task(id: i64, state: &str, title: &str, notes: Vec<&str>) -> HostEvent {
+        HostEvent::Task {
+            task_id: TaskId::Int(id),
+            state: state.into(),
+            title: title.into(),
+            notes: notes.into_iter().map(str::to_string).collect(),
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn history_controller_persists_search_is_redacted_and_restarts_cleanly() {
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("freefall-history-controller-{}-{sequence}", std::process::id()));
+        let history = directory.join("history.json");
+        let log = directory.join("controller.log");
+        let sink = Arc::new(FakeSink::default());
+        let features = FeatureFlags {
+            history_v2: true,
+            ..FeatureFlags::default()
+        };
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            log.clone(),
+            history.clone(),
+            Arc::new(crate::testing::FakeClock::new(50)),
+            sink,
+            audio_factory(),
+        )
+        .unwrap();
+        let client = worker.client();
+        client
+            .history_apply(HostEvent::Connected {
+                session: "s".into(),
+                brain: "fake".into(),
+                disclosure: "test".into(),
+            })
+            .unwrap();
+        client
+            .history_apply(history_event_task(1, "active", "show settings", vec![]))
+            .unwrap();
+        client
+            .history_apply(HostEvent::Commands(Commands {
+                cmds: vec![WireCommand {
+                    cmd_id: "c1".into(),
+                    line: "type \"SENTINEL-controller\"".into(),
+                    seq: None,
+                    frame_seq: None,
+                    mode: None,
+                    target: None,
+                    element: None,
+                    confirmed: None,
+                }],
+                frame_seq: None,
+            }))
+            .unwrap();
+        client
+            .history_apply(HostEvent::Clock(ClockReport {
+                cmd_id: "c1".into(),
+                obs: Some(2.0),
+                net: Some(3.0),
+                inf: Some(5.0),
+                line: None,
+                disp: Some(7.0),
+                app: Some(11.0),
+                fb: Some(13.0),
+            }))
+            .unwrap();
+        client
+            .history_apply(HostEvent::CommandResult(CommandResult {
+                cmd_id: "c1".into(),
+                ok: true,
+                at: 1.0,
+                error: None,
+                observed: None,
+            }))
+            .unwrap();
+        client
+            .history_apply(history_event_task(
+                1,
+                "done",
+                "show settings",
+                vec!["typed SENTINEL-controller"],
+            ))
+            .unwrap();
+
+        let records = client.history_list("SHOW").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].steps[0].clocks.total_ms(), 41.0);
+        assert!(!serde_json::to_string(&records).unwrap().contains("SENTINEL-controller"));
+        assert!(
+            !client
+                .history_log(&records[0].id)
+                .unwrap()
+                .contains("SENTINEL-controller")
+        );
+        let replay = client.history_replay(&records[0].id).unwrap();
+        assert_eq!(replay.task_id, records[0].id);
+        assert!(replay.replay);
+        assert_eq!(replay.mode, "dry-run");
+        assert!(
+            !std::fs::read_to_string(&history)
+                .unwrap()
+                .contains("SENTINEL-controller")
+        );
+        worker.shutdown().unwrap();
+
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            log.clone(),
+            history.clone(),
+            Arc::new(crate::testing::FakeClock::new(60)),
+            Arc::new(FakeSink::default()),
+            audio_factory(),
+        )
+        .unwrap();
+        let restored = worker.client().history_list("").unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].state, "done");
+        assert_eq!(restored[0].steps.len(), 1);
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn history_controller_marks_unfinished_work_stopped_after_restart() {
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "freefall-history-interrupted-{}-{sequence}",
+            std::process::id()
+        ));
+        let history = directory.join("history.json");
+        let log = directory.join("controller.log");
+        let features = FeatureFlags {
+            history_v2: true,
+            ..FeatureFlags::default()
+        };
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            log.clone(),
+            history.clone(),
+            Arc::new(crate::testing::FakeClock::new(100)),
+            Arc::new(FakeSink::default()),
+            audio_factory(),
+        )
+        .unwrap();
+        worker
+            .client()
+            .history_apply(HostEvent::Connected {
+                session: "s".into(),
+                brain: "fake".into(),
+                disclosure: "test".into(),
+            })
+            .unwrap();
+        worker
+            .client()
+            .history_apply(history_event_task(9, "active", "unfinished", vec![]))
+            .unwrap();
+        worker.shutdown().unwrap();
+
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            log,
+            history,
+            Arc::new(crate::testing::FakeClock::new(200)),
+            Arc::new(FakeSink::default()),
+            audio_factory(),
+        )
+        .unwrap();
+        let records = worker.client().history_list("").unwrap();
+        assert_eq!(records[0].state, "stopped");
+        assert_eq!(records[0].ended_at_ms, Some(200));
+        assert_eq!(records[0].duration_ms, Some(100));
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn diagnostics_and_history_never_persist_task_command_confirmation_or_transcript_text() {
+        let mut harness = Harness::new(FeatureFlags {
+            live_duplex: true,
+            rich_overlay: true,
+            history_v2: true,
+        });
+        let title_sentinel = "REA-HISTORY-TITLE-7f50b9c4";
+        let content_sentinel = "REA-CONTENT-SENTINEL-7f50b9c4: private words, audio bytes, and drawing content";
+
+        harness
+            .client
+            .history_apply(HostEvent::Connected {
+                session: "diagnostic-session".into(),
+                brain: "fake".into(),
+                disclosure: "test".into(),
+            })
+            .unwrap();
+        harness
+            .client
+            .history_apply(history_event_task(1, "active", title_sentinel, vec![title_sentinel]))
+            .unwrap();
+        harness
+            .client
+            .history_apply(HostEvent::Commands(Commands {
+                cmds: vec![WireCommand {
+                    cmd_id: "diagnostic-command".into(),
+                    line: format!("type \"{content_sentinel}\""),
+                    seq: None,
+                    frame_seq: None,
+                    mode: None,
+                    target: None,
+                    element: None,
+                    confirmed: None,
+                }],
+                frame_seq: None,
+            }))
+            .unwrap();
+        harness
+            .client
+            .live_transcript(freefall_protocol::LiveTranscript {
+                role: freefall_protocol::Speaker::User,
+                text: content_sentinel.into(),
+                is_final: Some(true),
+            })
+            .unwrap();
+        harness
+            .client
+            .live_transcript(freefall_protocol::LiveTranscript {
+                role: freefall_protocol::Speaker::Agent,
+                text: content_sentinel.into(),
+                is_final: Some(true),
+            })
+            .unwrap();
+        harness
+            .client
+            .set_confirm(Some(ConfirmPrompt {
+                id: "diagnostic-confirm".into(),
+                summary: content_sentinel.into(),
+                countdown_s: 10.0,
+            }))
+            .unwrap();
+        harness
+            .client
+            .session_status(false, Some(content_sentinel.into()))
+            .unwrap();
+        harness.client.live_start().unwrap();
+        harness.client.live_consent().unwrap();
+        harness
+            .client
+            .live_state(freefall_protocol::LiveState {
+                on: true,
+                provider: Some("diagnostic-fake".into()),
+                fps: Some(2.0),
+                audio_rate: Some(24_000),
+                error: None,
+            })
+            .unwrap();
+        let generation = harness.client.snapshot().unwrap().live.generation;
+        harness
+            .client
+            .live_play(generation, content_sentinel.as_bytes().to_vec())
+            .unwrap();
+        harness.client.live_stop().unwrap();
+        harness
+            .client
+            .log("diagnostic_state", "history_recovery=migrated")
+            .unwrap();
+
+        harness.worker.take().unwrap().shutdown().unwrap();
+        let directory = harness.log.parent().unwrap().to_path_buf();
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                files.push(path);
+            }
+        }
+        files.sort();
+        assert_eq!(files.len(), 2, "unexpected persisted files: {files:?}");
+        for path in &files {
+            let bytes = std::fs::read(path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains(content_sentinel),
+                "sensitive content leaked into {}: {text}",
+                path.display()
+            );
+            if path == &harness.log {
+                assert!(
+                    !text.contains(title_sentinel),
+                    "task title leaked into diagnostic output {}: {text}",
+                    path.display()
+                );
+            }
+        }
+        let log = std::fs::read_to_string(&harness.log).unwrap();
+        assert!(log.contains("diagnostic_state\thistory_recovery=migrated"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn history_save_failure_is_reported_without_blocking_the_controller() {
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("freefall-history-blocked-{}-{sequence}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let blocked = directory.join("not-a-directory");
+        std::fs::write(&blocked, b"file").unwrap();
+        let history = blocked.join("history.json");
+        let log = directory.join("controller.log");
+        let features = FeatureFlags {
+            history_v2: true,
+            ..FeatureFlags::default()
+        };
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            log,
+            history,
+            Arc::new(crate::testing::FakeClock::new(1)),
+            Arc::new(FakeSink::default()),
+            audio_factory(),
+        )
+        .unwrap();
+        let client = worker.client();
+        client
+            .history_apply(HostEvent::Connected {
+                session: "s".into(),
+                brain: "fake".into(),
+                disclosure: "test".into(),
+            })
+            .unwrap();
+        client
+            .history_apply(history_event_task(1, "active", "cannot save", vec![]))
+            .unwrap();
+        let snapshot = client.snapshot().unwrap();
+        assert!(snapshot.history_warning.is_some());
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn live_controller_starts_audio_only_after_brain_ack_and_mutes_by_generation() {
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("freefall-live-controller-{}-{sequence}", std::process::id()));
+        let device = crate::testing::FakeAudioDevice::default();
+        let captured = device.clone();
+        let factory: crate::audio::AudioFactory = Arc::new(move || Ok(Box::new(captured.clone())));
+        let features = FeatureFlags {
+            live_duplex: true,
+            ..FeatureFlags::default()
+        };
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            directory.join("controller.log"),
+            directory.join("history.json"),
+            Arc::new(crate::testing::FakeClock::new(10)),
+            Arc::new(FakeSink::default()),
+            factory,
+        )
+        .unwrap();
+        let client = worker.client();
+
+        let waiting = client.live_start().unwrap();
+        assert_eq!(waiting.live.phase, live::LivePhase::AwaitingConsent);
+        let starting = client.live_consent().unwrap();
+        assert_eq!(starting.live.phase, live::LivePhase::Starting);
+        assert!(!device.counters().2, "capture must wait for brain acknowledgement");
+
+        client
+            .live_state(freefall_protocol::LiveState {
+                on: true,
+                provider: Some("fake".into()),
+                fps: Some(2.0),
+                audio_rate: Some(24_000),
+                error: None,
+            })
+            .unwrap();
+        let active = client.snapshot().unwrap();
+        assert_eq!(active.live.phase, live::LivePhase::SilentObserving);
+        device.open_capture();
+        device.open_render();
+
+        device.push_capture(vec![1, 0, 2, 0]);
+        assert_eq!(client.live_input().unwrap(), Some(vec![1, 0, 2, 0]));
+        client.live_play(active.live.generation, vec![3, 0, 4, 0]).unwrap();
+        assert_eq!(device.next_output(), Some(vec![3, 0, 4, 0]));
+
+        let before = client.snapshot().unwrap().live.generation;
+        client
+            .live_activity(freefall_protocol::LiveActivity {
+                who: freefall_protocol::Speaker::Agent,
+                active: false,
+                interrupted: Some(true),
+            })
+            .unwrap();
+        let interrupted = client.snapshot().unwrap();
+        assert_eq!(interrupted.live.phase, live::LivePhase::Interrupted);
+        assert!(interrupted.live.generation > before);
+        assert_eq!(device.next_output(), None);
+        assert!(client.live_play(before, vec![8, 0]).is_err());
+        client.live_play(interrupted.live.generation, vec![9, 0]).unwrap();
+        assert_eq!(device.next_output(), Some(vec![9, 0]));
+
+        let stopping = client.live_stop().unwrap();
+        assert_eq!(stopping.live.phase, live::LivePhase::Stopping);
+        assert_eq!(device.next_output(), None);
+        assert!(!device.counters().2 && !device.counters().3);
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn push_to_talk_audio_requires_consent_connection_and_releases_the_endpoints() {
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("freefall-voice-controller-{}-{sequence}", std::process::id()));
+        let device = crate::testing::FakeAudioDevice::default();
+        let captured = device.clone();
+        let opens = Arc::new(AtomicU64::new(0));
+        let factory_opens = opens.clone();
+        let factory: crate::audio::AudioFactory = Arc::new(move || {
+            factory_opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(captured.clone()))
+        });
+        let worker = ControllerWorker::start(
+            initial_snapshot(
+                None,
+                FeatureFlags {
+                    live_duplex: true,
+                    ..FeatureFlags::default()
+                },
+            ),
+            directory.join("controller.log"),
+            directory.join("history.json"),
+            Arc::new(crate::testing::FakeClock::new(10)),
+            Arc::new(FakeSink::default()),
+            factory,
+        )
+        .unwrap();
+        let client = worker.client();
+        assert!(client.voice_start().is_err());
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        client.request_consent().unwrap();
+        client.approve_consent().unwrap();
+        assert!(client.voice_start().is_err(), "an unconnected session opened audio");
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        client.session_status(true, None).unwrap();
+        client.voice_start().unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        device.open_capture();
+        device.open_render();
+        device.push_capture(vec![1, 0, 2, 0]);
+        assert_eq!(client.live_input().unwrap(), Some(vec![1, 0, 2, 0]));
+
+        client.voice_stop().unwrap();
+        assert_eq!(device.next_output(), None);
+        assert!(!device.counters().2 && !device.counters().3);
+        assert_eq!(client.live_input().unwrap(), None);
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[ignore = "release soak; run explicitly with --ignored"]
+    fn live_controller_soak_keeps_audio_and_worker_resources_bounded() {
+        let seconds = std::env::var("FREEFALL_SOAK_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(1_800);
+        assert!(seconds > 0, "soak duration must be positive");
+        let duration = std::time::Duration::from_secs(seconds);
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("freefall-live-soak-{}-{sequence}", std::process::id()));
+        let device = crate::testing::FakeAudioDevice::default();
+        let captured = device.clone();
+        let factory: crate::audio::AudioFactory = Arc::new(move || Ok(Box::new(captured.clone())));
+        let features = FeatureFlags {
+            live_duplex: true,
+            ..FeatureFlags::default()
+        };
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            directory.join("controller.log"),
+            directory.join("history.json"),
+            Arc::new(crate::testing::FakeClock::new(10)),
+            Arc::new(FakeSink::default()),
+            factory,
+        )
+        .unwrap();
+        let client = worker.client();
+        client.live_start().unwrap();
+        client.live_consent().unwrap();
+        client
+            .live_state(freefall_protocol::LiveState {
+                on: true,
+                provider: Some("fake-soak".into()),
+                fps: Some(2.0),
+                audio_rate: Some(24_000),
+                error: None,
+            })
+            .unwrap();
+        device.open_capture();
+        device.open_render();
+
+        let started = std::time::Instant::now();
+        let warmup = std::cmp::min(duration / 4, std::time::Duration::from_secs(2));
+        let mut tick = 0u64;
+        while started.elapsed() < warmup {
+            device.push_capture(vec![0u8; 960]);
+            let _ = client.live_input().unwrap();
+            client
+                .live_play(client.snapshot().unwrap().live.generation, vec![0u8; 960])
+                .unwrap();
+            let _ = device.next_output();
+            tick = tick.saturating_add(1);
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let baseline = process_metrics();
+        let mut peak_private = baseline.0;
+        let mut peak_handles = baseline.1;
+        let mut peak_threads = baseline.2;
+        while started.elapsed() < duration {
+            device.push_capture(vec![0u8; 960]);
+            let _ = client.live_input().unwrap();
+            let generation = client.snapshot().unwrap().live.generation;
+            client.live_play(generation, vec![0u8; 960]).unwrap();
+            let _ = device.next_output();
+            if tick % 1_500 == 0 {
+                client
+                    .live_activity(freefall_protocol::LiveActivity {
+                        who: freefall_protocol::Speaker::Agent,
+                        active: false,
+                        interrupted: Some(true),
+                    })
+                    .unwrap();
+                thread::sleep(std::time::Duration::from_millis(2));
+                device.next_output().unwrap_or_else(|| Vec::new());
+            }
+            tick = tick.saturating_add(1);
+            if tick % 1_500 == 0 {
+                let sample = process_metrics();
+                peak_private = peak_private.max(sample.0);
+                peak_handles = peak_handles.max(sample.1);
+                peak_threads = peak_threads.max(sample.2);
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let ending = process_metrics();
+        peak_private = peak_private.max(ending.0);
+        peak_handles = peak_handles.max(ending.1);
+        peak_threads = peak_threads.max(ending.2);
+        client.live_stop().unwrap();
+        assert_eq!(device.next_output(), None);
+        let (_, _, capture_open, render_open) = device.counters();
+        assert!(!capture_open && !render_open);
+
+        let mib = 1024 * 1024;
+        assert!(
+            peak_private <= baseline.0 + 48 * mib,
+            "private memory grew from {} to {} bytes over {} seconds",
+            baseline.0,
+            peak_private,
+            seconds
+        );
+        assert!(
+            peak_handles <= baseline.1 + 16,
+            "handle count grew from {} to {} over {} seconds",
+            baseline.1,
+            peak_handles,
+            seconds
+        );
+        assert!(
+            peak_threads <= baseline.2 + 4,
+            "thread count grew from {} to {} over {} seconds",
+            baseline.2,
+            peak_threads,
+            seconds
+        );
+        eprintln!(
+            "live soak passed: seconds={seconds}; private_bytes={}->{}; handles={}->{}; threads={}->{}",
+            baseline.0, peak_private, baseline.1, peak_handles, baseline.2, peak_threads
+        );
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn live_disconnect_clears_audio_and_rejects_the_previous_generation() {
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("freefall-live-disconnect-{}-{sequence}", std::process::id()));
+        let device = crate::testing::FakeAudioDevice::default();
+        let captured = device.clone();
+        let factory: crate::audio::AudioFactory = Arc::new(move || Ok(Box::new(captured.clone())));
+        let features = FeatureFlags {
+            live_duplex: true,
+            ..FeatureFlags::default()
+        };
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            directory.join("controller.log"),
+            directory.join("history.json"),
+            Arc::new(crate::testing::FakeClock::new(20)),
+            Arc::new(FakeSink::default()),
+            factory,
+        )
+        .unwrap();
+        let client = worker.client();
+
+        client.live_start().unwrap();
+        client.live_consent().unwrap();
+        client
+            .live_state(freefall_protocol::LiveState {
+                on: true,
+                provider: Some("fake".into()),
+                fps: Some(2.0),
+                audio_rate: Some(24_000),
+                error: None,
+            })
+            .unwrap();
+        let active = client.snapshot().unwrap();
+        device.open_capture();
+        device.open_render();
+        client.live_play(active.live.generation, vec![3, 0, 4, 0]).unwrap();
+        assert_eq!(device.next_output(), Some(vec![3, 0, 4, 0]));
+
+        client
+            .audio_diagnostic("capture_recovering", "endpoint unplugged")
+            .unwrap();
+        let recovering = client.snapshot().unwrap();
+        assert_eq!(recovering.live.generation, active.live.generation);
+        assert!(recovering.audio_status.as_deref().unwrap().contains("reconnecting"));
+        client.live_play(active.live.generation, vec![5, 0]).unwrap();
+        assert_eq!(device.next_output(), Some(vec![5, 0]));
+
+        client.live_disconnected("socket closed").unwrap();
+        let failed = client.snapshot().unwrap();
+        assert_eq!(failed.live.phase, live::LivePhase::Failed);
+        assert!(failed.live.generation > active.live.generation);
+        assert_eq!(device.next_output(), None);
+        assert!(client.live_play(active.live.generation, vec![6, 0]).is_err());
+
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn live_brain_ack_without_consent_never_opens_the_audio_device() {
+        let sequence = NEXT_HARNESS.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("freefall-live-consent-{}-{sequence}", std::process::id()));
+        let opens = Arc::new(AtomicU64::new(0));
+        let factory_opens = opens.clone();
+        let factory: crate::audio::AudioFactory = Arc::new(move || {
+            factory_opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(crate::testing::FakeAudioDevice::default()))
+        });
+        let features = FeatureFlags {
+            live_duplex: true,
+            ..FeatureFlags::default()
+        };
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, features),
+            directory.join("controller.log"),
+            directory.join("history.json"),
+            Arc::new(crate::testing::FakeClock::new(30)),
+            Arc::new(FakeSink::default()),
+            factory,
+        )
+        .unwrap();
+        let client = worker.client();
+
+        let waiting = client.live_start().unwrap();
+        assert_eq!(waiting.live.phase, live::LivePhase::AwaitingConsent);
+        client
+            .live_state(freefall_protocol::LiveState {
+                on: true,
+                provider: Some("fake".into()),
+                fps: Some(2.0),
+                audio_rate: Some(24_000),
+                error: None,
+            })
+            .unwrap();
+        let after_premature = client.snapshot().unwrap();
+        assert_eq!(after_premature.live.phase, live::LivePhase::AwaitingConsent);
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        assert_eq!(after_premature.live.generation, waiting.live.generation);
+
+        client.live_consent().unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        client
+            .live_state(freefall_protocol::LiveState {
+                on: true,
+                provider: Some("fake".into()),
+                fps: Some(2.0),
+                audio_rate: Some(24_000),
+                error: None,
+            })
+            .unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn backend_events_never_contain_media_or_credentials() {
+        let sink = Arc::new(FakeSink::default());
+        let log = std::env::temp_dir().join(format!("freefall-event-shape-{}.log", std::process::id()));
+        let history = log.with_extension("json");
+        let worker = ControllerWorker::start(
+            initial_snapshot(None, FeatureFlags::default()),
+            log.clone(),
+            history.clone(),
+            Arc::new(crate::testing::FakeClock::new(42)),
+            sink.clone(),
+            audio_factory(),
+        )
+        .unwrap();
+        let client = worker.client();
+        client.set_hotkey(true).unwrap();
+        let event = sink.0.lock().unwrap().last().cloned().unwrap();
+        let value = serde_json::to_value(event).unwrap();
+        let text = value.to_string();
+        assert!(text.contains("protocolVersion") && text.contains("revision"));
+        for forbidden in ["pcm", "jpeg", "png", "apiKey", "password", "samples", "frameData"] {
+            assert!(!text.contains(forbidden), "unexpected field {forbidden}: {text}");
+        }
+        worker.shutdown().unwrap();
+        let _ = std::fs::remove_file(log);
+        let _ = std::fs::remove_file(history);
+    }
+
+    #[test]
+    fn teaching_progress_is_published_to_the_ui_snapshot() {
+        let harness = Harness::new(FeatureFlags {
+            rich_overlay: true,
+            ..FeatureFlags::default()
+        });
+        let ui = session::TeachingUi {
+            active: true,
+            step: Some(3),
+            position: 2,
+            total: 4,
+        };
+        harness.client.teaching_ui(ui).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if harness.client.snapshot().unwrap().teaching == ui {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(harness.client.snapshot().unwrap().teaching, ui);
+        assert!(
+            harness
+                .sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "teaching" && event.snapshot.teaching == ui)
+        );
+        harness.finish();
+    }
+
+    #[test]
+    fn noop_sink_and_system_clock_are_safe_fallbacks() {
+        NoopEventSink.publish(BackendEvent {
+            protocol_version: runtime::PROTOCOL_VERSION,
+            revision: 0,
+            kind: "test".into(),
+            snapshot: initial_snapshot(None, FeatureFlags::default()),
+        });
+        assert!(SystemClock.unix_millis() > 0);
+    }
+}

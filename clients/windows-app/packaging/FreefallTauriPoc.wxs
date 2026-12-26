@@ -1,0 +1,69 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Freefall"
+      Manufacturer="Freefall"
+      Version="0.1.0"
+      UpgradeCode="7D2BBE04-72D0-4E54-992D-8BD39F73033A"
+      Scope="perUser"
+      Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer Freefall version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Freefall" />
+    </StandardDirectory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="Application" Guid="C6EE4900-F2E4-4A27-9873-A34164631B22">
+        <File Id="FreefallApp" Source="$(var.StageDir)\freefall-windows-app.exe" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="Freefall" Level="1">
+      <ComponentRef Id="Application" />
+    </Feature>
+
+    <Property Id="WV2_MACHINE32">
+      <RegistrySearch
+          Id="WebView2Machine32"
+          Root="HKLM"
+          Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+          Name="pv"
+          Type="raw"
+          Bitness="always32" />
+    </Property>
+    <Property Id="WV2_MACHINE64">
+      <RegistrySearch
+          Id="WebView2Machine64"
+          Root="HKLM"
+          Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+          Name="pv"
+          Type="raw"
+          Bitness="always64" />
+    </Property>
+    <Property Id="WV2_USER">
+      <RegistrySearch
+          Id="WebView2User"
+          Root="HKCU"
+          Key="Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+          Name="pv"
+          Type="raw"
+          Bitness="default" />
+    </Property>
+
+    <Binary Id="WebView2Bootstrapper" SourceFile="$(var.StageDir)\MicrosoftEdgeWebView2Setup.exe" />
+    <CustomAction
+        Id="InstallWebView2"
+        BinaryRef="WebView2Bootstrapper"
+        ExeCommand="/silent /install"
+        Execute="deferred"
+        Impersonate="yes"
+        Return="check" />
+    <InstallExecuteSequence>
+      <Custom
+          Action="InstallWebView2"
+          After="InstallFiles"
+          Condition="(NOT Installed OR REINSTALL) AND (NOT WV2_MACHINE32 OR WV2_MACHINE32 = &quot;0.0.0.0&quot;) AND (NOT WV2_MACHINE64 OR WV2_MACHINE64 = &quot;0.0.0.0&quot;) AND (NOT WV2_USER OR WV2_USER = &quot;0.0.0.0&quot;)" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

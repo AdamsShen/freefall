@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "poc-main",
+  "description": "Capabilities for the on-demand Freefall POC window",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
