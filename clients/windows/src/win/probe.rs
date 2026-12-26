@@ -3,6 +3,7 @@
 //! [`crate::winlist`]; this only reads the raw values.
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
@@ -125,7 +126,13 @@ pub fn class_name(h: HWND) -> String {
 pub fn text_child(top: HWND) -> Option<HWND> {
     let mut children: Vec<HWND> = Vec::new();
     // SAFETY: the callback only pushes into `children`, which outlives the call.
-    let _ = unsafe { EnumChildWindows(Some(top), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize)) };
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(top),
+            Some(collect),
+            LPARAM(&mut children as *mut Vec<HWND> as isize),
+        )
+    };
     children.into_iter().find(|child| {
         let class = class_name(*child);
         let text = class == "Edit" || class.starts_with("RichEdit");
@@ -242,21 +249,30 @@ pub fn password_field_rects() -> Result<Vec<[f64; 4]>, String> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_IsPasswordPropertyId,
+        CUIAutomation8, IUIAutomation, IUIAutomation2, TreeScope_Descendants, UIA_IsPasswordPropertyId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows::core::Interface;
 
     // SAFETY: COM is initialized on this thread by win::init. The reads do not keep the elements.
     unsafe {
-        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("password fields: {e}"))?;
+        let bounded: IUIAutomation2 = uia
+            .cast()
+            .map_err(|e| format!("password fields: bounded automation unavailable: {e}"))?;
+        bounded
+            .SetConnectionTimeout(1_000)
+            .map_err(|e| format!("password fields: connection timeout: {e}"))?;
+        bounded
+            .SetTransactionTimeout(2_000)
+            .map_err(|e| format!("password fields: transaction timeout: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(3);
         let value = VARIANT {
             Anonymous: VARIANT_0 {
                 Anonymous: ManuallyDrop::new(VARIANT_0_0 {
                     vt: VT_BOOL,
-                    Anonymous: VARIANT_0_0_0 {
-                        boolVal: true.into(),
-                    },
+                    Anonymous: VARIANT_0_0_0 { boolVal: true.into() },
                     ..Default::default()
                 }),
             },
@@ -277,12 +293,21 @@ pub fn password_field_rects() -> Result<Vec<[f64; 4]>, String> {
         }
         let mut rects = Vec::new();
         for hwnd in roots {
+            if Instant::now() >= deadline {
+                return Err("password fields: automation time budget exceeded".into());
+            }
             let Ok(root) = uia.ElementFromHandle(hwnd) else {
                 continue;
             };
+            if Instant::now() >= deadline {
+                return Err("password fields: automation time budget exceeded".into());
+            }
             let Ok(found) = root.FindAll(TreeScope_Descendants, &condition) else {
                 return Err("password fields: a window could not be checked".into());
             };
+            if Instant::now() >= deadline {
+                return Err("password fields: automation time budget exceeded".into());
+            }
             let count = found.Length().map_err(|e| format!("password fields: {e}"))?;
             for index in 0..count {
                 let element = found.GetElement(index).map_err(|e| format!("password fields: {e}"))?;

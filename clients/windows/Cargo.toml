@@ -20,6 +20,9 @@ path = "src/bin/fixture.rs"
 [dependencies]
 freefall-client-core.workspace = true
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"
+
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
 # Checked: 0.62.2, published 2025-10-06 by Microsoft (microsoft/windows-rs),
