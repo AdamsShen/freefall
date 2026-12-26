@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -9,7 +9,10 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
+use brain_service::{BrainLaunchOptions, BrainManager, EnsuredBrain};
 use history::{HistoryStore, ReplayRequest, TaskRecord};
+use live_credentials::LiveKeyStatus;
+use live_settings::{LiveProvider, LiveSettings};
 use runtime::{
     AppSnapshot, BackendEvent, Clock, ControllerClient, ControllerWorker, EventSink, FeatureFlags, NoopEventSink,
     SystemClock,
@@ -21,10 +24,14 @@ mod annotation_store;
 mod audio;
 #[cfg(windows)]
 mod audio_win;
+mod brain_service;
+mod consent_store;
 mod credentials;
 mod history;
 mod hotkey;
 mod live;
+mod live_credentials;
+mod live_settings;
 #[cfg(windows)]
 mod model_service;
 #[cfg(windows)]
@@ -39,12 +46,24 @@ mod webview2;
 
 const HOTKEY: &str = "ctrl+shift+space";
 const EVENT_NAME: &str = "freefall-backend-event";
+const DEFAULT_BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
+
+#[derive(Clone)]
+struct ConnectionSettings {
+    url: String,
+    mode: String,
+    private: Option<String>,
+}
 
 #[derive(Clone)]
 struct AppState {
     controller: ControllerClient,
     session: SessionClient,
     annotation_path: PathBuf,
+    consent_path: PathBuf,
+    brain: Arc<BrainManager>,
+    live_settings: Arc<LiveSettings>,
+    last_connection: Arc<Mutex<Option<ConnectionSettings>>>,
 }
 
 struct TauriEventSink(AppHandle);
@@ -52,6 +71,141 @@ struct TauriEventSink(AppHandle);
 impl EventSink for TauriEventSink {
     fn publish(&self, event: BackendEvent) {
         let _ = self.0.emit(EVENT_NAME, event);
+    }
+}
+
+fn ensure_owned_brain(state: &AppState, url: &str) -> Result<EnsuredBrain, String> {
+    let environment = live_credentials::runtime_environment();
+    let ensured = state.brain.ensure_with_env(url, &environment)?;
+    let _ = state.controller.log(
+        "brain_ready",
+        format!(
+            "url={}; started_by_app={}; moved={}",
+            ensured.url,
+            ensured.started_by_app,
+            ensured.moved.as_deref().unwrap_or("none")
+        ),
+    );
+    Ok(ensured)
+}
+
+fn connect_requested(
+    state: &AppState,
+    settings: ConnectionSettings,
+    resume_live: Option<String>,
+) -> Result<(), String> {
+    let ensured = ensure_owned_brain(state, &settings.url)?;
+    state.session.reconnect_with_owner(
+        ensured.url,
+        settings.mode.clone(),
+        settings.private.clone(),
+        ensured.owner_token,
+        resume_live,
+    )?;
+    *state.last_connection.lock().unwrap_or_else(|error| error.into_inner()) = Some(settings);
+    Ok(())
+}
+
+fn spawn_auto_connect(state: AppState, url: String) {
+    let thread_state = state.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("freefall-startup-session".into())
+        .spawn(move || {
+            let consented = thread_state
+                .controller
+                .snapshot()
+                .map(|snapshot| snapshot.consented)
+                .unwrap_or(false);
+            let result = if consented {
+                connect_requested(
+                    &thread_state,
+                    ConnectionSettings {
+                        url,
+                        mode: "dry-run".into(),
+                        private: None,
+                    },
+                    None,
+                )
+            } else {
+                ensure_owned_brain(&thread_state, &url).map(|_| ())
+            };
+            if let Err(error) = result {
+                let event = if consented {
+                    "auto_connect_failed"
+                } else {
+                    "auto_start_failed"
+                };
+                let _ = thread_state.controller.log(event, error);
+            }
+        })
+    {
+        let _ = state.controller.log("startup_session_thread_failed", error.to_string());
+    }
+}
+
+fn stop_live_if_running(state: &AppState) -> Result<(), String> {
+    let before = state.controller.snapshot()?;
+    if matches!(before.live.phase, live::LivePhase::Off | live::LivePhase::Failed) {
+        return Ok(());
+    }
+    let snapshot = state.controller.live_stop()?;
+    if live_stop_reaches_session(&before) {
+        let _ = state.session.live_stop(snapshot.live.generation);
+    }
+    Ok(())
+}
+
+fn restart_brain_for_live_keys(state: &AppState) -> Result<(), String> {
+    let snapshot = state.controller.snapshot()?;
+    let resume_live = if live_mode_active(&snapshot) {
+        let provider = state.live_settings.selected();
+        live_credentials::has(provider).then(|| provider.brain_spec().to_string())
+    } else {
+        None
+    };
+    stop_live_if_running(state)?;
+    let requested_url = state
+        .last_connection
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .map(|connection| connection.url.clone())
+        .unwrap_or_else(|| DEFAULT_BRAIN_URL.into());
+    let environment = live_credentials::runtime_environment();
+    let ensured = state.brain.restart(&requested_url, &environment)?;
+    let _ = state.controller.log(
+        "brain_restart_for_keys",
+        format!("url={}; started_by_app={}", ensured.url, ensured.started_by_app),
+    );
+    if !ensured.started_by_app {
+        let _ = state.controller.log(
+            "brain_external_unchanged",
+            "saved Live keys are only passed to a brain started by this app",
+        );
+        return Ok(());
+    }
+    let connection = state
+        .last_connection
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(connection) = connection {
+        state.session.reconnect_with_owner(
+            ensured.url,
+            connection.mode,
+            connection.private,
+            ensured.owner_token,
+            resume_live,
+        )?;
+    }
+    Ok(())
+}
+
+fn provider_label(provider: LiveProvider) -> &'static str {
+    match provider {
+        LiveProvider::GeminiLive => "Gemini Live",
+        LiveProvider::OpenAiRealtime => "OpenAI Realtime",
+        LiveProvider::QwenOmni => "Qwen Omni",
     }
 }
 
@@ -67,12 +221,19 @@ fn request_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
 
 #[tauri::command]
 fn approve_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    state.controller.approve_consent()
+    let snapshot = state.controller.approve_consent()?;
+    if let Err(error) = consent_store::accept(&state.consent_path) {
+        let _ = state.controller.log("consent_persist_failed", error);
+    }
+    spawn_auto_connect(state.inner().clone(), DEFAULT_BRAIN_URL.into());
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn deny_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    state.controller.deny_consent()
+    let snapshot = state.controller.deny_consent()?;
+    consent_store::clear(&state.consent_path)?;
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -119,9 +280,17 @@ fn live_start(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     if !state.controller.snapshot()?.connected {
         return Err("connect to a brain first".into());
     }
+    let provider = state.live_settings.selected();
+    if !live_credentials::has(provider) {
+        return Err(format!(
+            "configure the {} API key in Models before starting Live",
+            provider_label(provider)
+        ));
+    }
     let snapshot = state.controller.live_start()?;
+    let spec = provider.brain_spec().to_string();
     if live_start_reaches_session(&snapshot)
-        && let Err(error) = state.session.live_start(None, snapshot.live.generation)
+        && let Err(error) = state.session.live_start(Some(spec), snapshot.live.generation)
     {
         let _ = state.controller.live_disconnected(error.clone());
         return Err(error);
@@ -146,8 +315,18 @@ fn live_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     if !state.controller.snapshot()?.connected {
         return Err("connect to a brain first".into());
     }
+    let provider = state.live_settings.selected();
+    if !live_credentials::has(provider) {
+        return Err(format!(
+            "configure the {} API key in Models before starting Live",
+            provider_label(provider)
+        ));
+    }
     let snapshot = state.controller.live_consent()?;
-    if let Err(error) = state.session.live_start(None, snapshot.live.generation) {
+    if let Err(error) = state
+        .session
+        .live_start(Some(provider.brain_spec().to_string()), snapshot.live.generation)
+    {
         let _ = state.controller.live_disconnected(error.clone());
         return Err(error);
     }
@@ -190,6 +369,56 @@ fn speech_stop(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     state.controller.speech_stop()
 }
 
+#[tauri::command]
+fn live_key_status() -> LiveKeyStatus {
+    live_credentials::status()
+}
+
+#[tauri::command]
+fn save_live_key(state: State<'_, AppState>, provider: String, api_key: String) -> Result<LiveKeyStatus, String> {
+    let provider = LiveProvider::parse(&provider)?;
+    live_credentials::save(provider, &api_key)?;
+    let _ = state
+        .controller
+        .log("live_key_saved", format!("provider={}", provider.as_str()));
+    if let Err(error) = restart_brain_for_live_keys(&state) {
+        let _ = state.controller.log("live_key_reload_failed", error);
+    }
+    Ok(live_credentials::status())
+}
+
+#[tauri::command]
+fn clear_live_key(state: State<'_, AppState>, provider: String) -> Result<LiveKeyStatus, String> {
+    let provider = LiveProvider::parse(&provider)?;
+    if state.live_settings.selected() == provider {
+        stop_live_if_running(&state)?;
+    }
+    live_credentials::clear(provider)?;
+    let _ = state
+        .controller
+        .log("live_key_cleared", format!("provider={}", provider.as_str()));
+    if let Err(error) = restart_brain_for_live_keys(&state) {
+        let _ = state.controller.log("live_key_reload_failed", error);
+    }
+    Ok(live_credentials::status())
+}
+
+#[tauri::command]
+fn live_provider_get(state: State<'_, AppState>) -> String {
+    state.live_settings.selected().as_str().to_string()
+}
+
+#[tauri::command]
+fn select_live_provider(state: State<'_, AppState>, provider: String) -> Result<String, String> {
+    let provider = LiveProvider::parse(&provider)?;
+    stop_live_if_running(&state)?;
+    let selected = state.live_settings.select(provider)?;
+    let _ = state
+        .controller
+        .log("live_provider_selected", format!("provider={}", selected.as_str()));
+    Ok(selected.as_str().to_string())
+}
+
 #[cfg(windows)]
 #[tauri::command]
 fn magpie_models(gateway: String) -> Result<model_service::MagpieModels, String> {
@@ -222,7 +451,30 @@ fn connect_session(
     if mode == "background" && private.is_none() {
         return Err("Background mode needs a target application".into());
     }
-    state.session.connect(url, mode, private)
+    let resume_live = if live_mode_active(&snapshot) {
+        let provider = state.live_settings.selected();
+        if !live_credentials::has(provider) {
+            return Err(format!(
+                "configure the {} API key in Models before switching modes with Live on",
+                provider_label(provider)
+            ));
+        }
+        Some(provider.brain_spec().to_string())
+    } else {
+        None
+    };
+    connect_requested(
+        &state,
+        ConnectionSettings { url, mode, private },
+        resume_live,
+    )
+}
+
+fn live_mode_active(snapshot: &AppSnapshot) -> bool {
+    !matches!(
+        snapshot.live.phase,
+        live::LivePhase::Off | live::LivePhase::Failed | live::LivePhase::Stopping
+    )
 }
 
 #[tauri::command]
@@ -1009,8 +1261,19 @@ fn main() {
         Ok(flags) => (flags, None),
         Err(error) => (FeatureFlags::default(), Some(error)),
     };
-    let initial = initial_snapshot(webview2.clone(), features);
+    let mut initial = initial_snapshot(webview2.clone(), features);
     let setup_args = args.clone();
+    let consent_path = consent_store::default_path();
+    let probe_run = setup_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--self-test" | "--capture-gate" | "--interaction-gate" | "--hidden-probe"
+        )
+    });
+    if !probe_run && consent_store::accepted(&consent_path) {
+        initial.consented = true;
+        initial.screen_shared = true;
+    }
 
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -1032,6 +1295,11 @@ fn main() {
             clear_speech_api_key,
             speech_test,
             speech_stop,
+            live_key_status,
+            save_live_key,
+            clear_live_key,
+            live_provider_get,
+            select_live_provider,
             magpie_models,
             configure_magpie,
             connect_session,
@@ -1068,11 +1336,19 @@ fn main() {
             let session_worker = session::SessionWorker::start(controller.clone()).map_err(std::io::Error::other)?;
             let session = session_worker.client();
             let annotation_path = annotation_store::default_path();
-            app.manage(AppState {
+            let app_state = AppState {
                 controller: controller.clone(),
                 session,
                 annotation_path,
-            });
+                consent_path,
+                brain: Arc::new(BrainManager::new(BrainLaunchOptions::default())),
+                live_settings: Arc::new(LiveSettings::load(LiveSettings::default_path())),
+                last_connection: Arc::new(Mutex::new(None)),
+            };
+            app.manage(app_state.clone());
+            if !probe_run {
+                spawn_auto_connect(app_state, DEFAULT_BRAIN_URL.into());
+            }
             if let Some(error) = &feature_error {
                 let _ = controller.log("features_refused", error);
             }
@@ -1174,6 +1450,7 @@ fn main() {
             let exit_session = state.session.clone();
             let _ = exit_controller.log("app_exit", "event_loop_stopped");
             let _ = exit_session.shutdown();
+            state.brain.stop();
             let _ = exit_controller.shutdown();
         }
     });

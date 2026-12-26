@@ -18,6 +18,9 @@ enum SessionCommand {
         url: String,
         mode: String,
         private: Option<String>,
+        owner_token: Option<String>,
+        resume_live: Option<String>,
+        reply: Option<SyncSender<Result<(), String>>>,
     },
     Submit {
         text: String,
@@ -64,7 +67,49 @@ impl SessionClient {
             url: url.into(),
             mode: mode.into(),
             private,
+            owner_token: None,
+            resume_live: None,
+            reply: None,
         })
+    }
+
+    pub fn connect_with_owner(
+        &self,
+        url: impl Into<String>,
+        mode: impl Into<String>,
+        private: Option<String>,
+        owner_token: Option<String>,
+    ) -> Result<(), String> {
+        self.send(SessionCommand::Connect {
+            url: url.into(),
+            mode: mode.into(),
+            private,
+            owner_token,
+            resume_live: None,
+            reply: None,
+        })
+    }
+
+    pub fn reconnect_with_owner(
+        &self,
+        url: impl Into<String>,
+        mode: impl Into<String>,
+        private: Option<String>,
+        owner_token: Option<String>,
+        resume_live: Option<String>,
+    ) -> Result<(), String> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.send(SessionCommand::Connect {
+            url: url.into(),
+            mode: mode.into(),
+            private,
+            owner_token,
+            resume_live,
+            reply: Some(reply),
+        })?;
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "session reconnect did not answer in time".to_string())?
     }
 
     pub fn submit(&self, text: impl Into<String>) -> Result<(), String> {
@@ -271,10 +316,28 @@ fn run(commands: Receiver<SessionCommand>, controller: ControllerClient) {
     };
     loop {
         match commands.recv_timeout(Duration::from_millis(8)) {
-            Ok(SessionCommand::Connect { url, mode, private }) => {
+            Ok(SessionCommand::Connect {
+                url,
+                mode,
+                private,
+                owner_token,
+                resume_live,
+                reply,
+            }) => {
                 worker.disconnect();
-                if let Err(error) = worker.connect(&url, &mode, private) {
-                    let _ = worker.controller.session_status(false, Some(error));
+                let mut result = worker.connect(&url, &mode, private, owner_token);
+                if result.is_ok()
+                    && let Some(provider) = resume_live
+                    && let Err(error) = worker.resume_live(Some(provider))
+                {
+                    let _ = worker.controller.live_disconnected(error.clone());
+                    result = Err(error);
+                }
+                if let Err(error) = &result {
+                    let _ = worker.controller.session_status(false, Some(error.clone()));
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
                 }
             }
             Ok(SessionCommand::Submit { text }) => {
@@ -444,7 +507,13 @@ impl Worker {
         }
     }
 
-    fn connect(&mut self, url: &str, mode: &str, private: Option<String>) -> Result<(), String> {
+    fn connect(
+        &mut self,
+        url: &str,
+        mode: &str,
+        private: Option<String>,
+        owner_token: Option<String>,
+    ) -> Result<(), String> {
         let mode = match mode {
             "dry-run" | "" => Mode::DryRun,
             "drive" => Mode::Drive,
@@ -468,6 +537,7 @@ impl Worker {
         let display = win::probe::display_under_pointer(&backends.capture.displays());
         let mut options = HostOptions::new(freefall_windows::CLIENT_NAME, url);
         options.mode = mode;
+        options.owner_token = owner_token;
         options.private = private;
         options.target = target;
         options.ask_confirm = true;
@@ -489,10 +559,19 @@ impl Worker {
         Ok(())
     }
 
+    fn resume_live(&mut self, provider: Option<String>) -> Result<(), String> {
+        let snapshot = self.controller.live_start()?;
+        let host = self.host.as_mut().ok_or("not connected")?;
+        host.live_start_at(true, provider.as_deref(), snapshot.live.generation)
+    }
+
     fn disconnect(&mut self) {
         self.release_push_to_talk(false);
+        let live_active = self.live_is_active();
         if self.host.take().is_some() {
-            let _ = self.controller.live_disconnected("session disconnected");
+            if live_active {
+                let _ = self.controller.live_disconnected("session disconnected");
+            }
         }
         self.live_audio_enabled = false;
         self.overlay_enabled = false;
@@ -508,6 +587,20 @@ impl Worker {
         self.publish_lesson_ui();
         let _ = self.controller.session_status(false, None);
         let _ = self.controller.set_confirm(None);
+    }
+
+    fn live_is_active(&self) -> bool {
+        self.controller
+            .snapshot()
+            .map(|snapshot| {
+                !matches!(
+                    snapshot.live.phase,
+                    crate::live::LivePhase::Off
+                        | crate::live::LivePhase::Failed
+                        | crate::live::LivePhase::Stopping
+                )
+            })
+            .unwrap_or(false)
     }
 
     fn submit(&mut self, text: &str) -> Result<(), String> {
@@ -551,7 +644,9 @@ impl Worker {
                 self.host = None;
                 self.live_audio_enabled = false;
                 self.release_push_to_talk(false);
-                let _ = self.controller.live_disconnected(error.clone());
+                if self.live_is_active() {
+                    let _ = self.controller.live_disconnected(error.clone());
+                }
                 let _ = self.controller.session_status(false, Some(error));
                 return;
             }
@@ -806,7 +901,9 @@ impl Worker {
                 }
                 HostEvent::Stopped => {
                     let _ = self.controller.set_confirm(None);
-                    let _ = self.controller.live_disconnected("user stopped the task");
+                    if self.live_is_active() {
+                        let _ = self.controller.live_disconnected("user stopped the task");
+                    }
                     if self.overlay_enabled {
                         crate::overlay_native::set_state("stopped");
                     }
