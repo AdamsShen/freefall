@@ -1,6 +1,6 @@
 # Windows Tauri 客户端：Live 双向音频、语音回复、富浮层与历史遥测执行计划
 
-状态：Live、富浮层、历史与 Reply voice 的基础自动验证完成；Reply voice 已实现默认关闭的 Windows 本机 SAPI、指定系统语音、OpenAI 流式 PCM16 假服务链路、Windows 凭据管理器、首段播放前本机回退、有界队列、试听和立即停播，但真实云端密钥、真实可听播放与设备矩阵尚未完成；真实音频端点、两个 Live provider、多屏/DPI/RDP 和安装矩阵门禁尚未通过  
+状态：Live、富浮层、历史与 Reply voice 的基础自动验证完成；Reply voice 已实现默认关闭的 Windows 本机 SAPI、指定系统语音、OpenAI 流式 PCM16 假服务链路、Windows 凭据管理器、首段播放前本机回退、有界队列、试听和立即停播，但真实云端密钥、真实可听播放与设备矩阵尚未完成；真实音频端点、Gemini/OpenAI/Qwen Live 真实连接、多屏/DPI/RDP 和安装矩阵门禁尚未通过
 适用范围：Windows x64 的 Tauri/WebView2 + HTML/CSS + Rust 客户端  
 基线：`clients/windows-app` POC、`clients/core`、`clients/protocol`、现有 Win32 后端和 Python brain  
 目标：四项能力达到可发布质量，而不是只提供演示入口
@@ -537,6 +537,8 @@ cargo test                         # clients/windows-app
 
 - [x] 输入输出转换到 24 kHz/mono/PCM16，连续边界测试通过。
 - [x] 会话状态明确；启动前不发送捕获，停止先本地静音和停采集。
+- [x] Live 作为 Dry-run、Guide、Drive、Background 之上的独立开关，不占用基础模式；
+  切换基础模式时保留 Live 开关意图并在重连后恢复。
 - [x] 打断、停止、断线和重连后，播放代次阻止全部旧音频。
 - [x] Activity 与转录进入 UI，音频只留在 Rust/Win32。
 - [ ] 拔插、默认变化、睡眠恢复和音频服务重启通过。
@@ -801,6 +803,28 @@ cargo test                         # clients/windows-app
   删除，保存内容明确排除答案卡片、聊天内容和密码字段。Windows Tauri 客户端
   78 项通过、2 项显式忽略；`node --check ui/app.js` 和 release 构建通过。
   已在 release 窗口实际验证“屏幕教学”页面的步骤导航、保存、恢复和删除入口。
+
+### Live 叠加语义与多提供商配置
+
+- Live 与工作模式改为正交状态：Dry-run、Guide、Drive、Background 是基础模式，
+  Live 是叠加在基础模式上的独立开关。主页提供唯一的 switch；
+  关闭 Live 不改变所选工作模式。
+- 左侧不再保留独立的“Live 对话”顶级页面，避免把叠加状态包装成并列模式；
+  主页只保留一个 Live 开关，运行阶段、错误、转录、麦克风同意和“停止并静音”
+  收在同一主页状态区。Live 开启或等待授权时该区自动展开，提供商与密钥继续留在
+  “模型服务”，回复语音继续留在独立的“回复语音”设置页。
+- 已连接会话切换基础模式时会重连并重新应用新模式；若切换前 Live 处于开启、
+  等待同意或启动状态，重连成功后使用当前选中的 provider 恢复 Live。重连失败或
+  provider 密钥缺失时不伪装成已恢复。
+- Gemini Live、OpenAI Realtime 与 Qwen Omni 分别使用独立 Windows 凭据槽，可
+  同时保存三个密钥；一次 Live 只使用当前选中的 provider，切换 provider 不清除
+  其他密钥。只有应用自己启动的 brain 子进程会收到当前 provider 所需的环境变量。
+- 模型服务页此前因缺少 `models` pane 的显示选择器而空白，已补齐并新增页面
+  显示规则回归；最新 release 真实窗口已确认 Magpie 可选接入与三个 Live 密钥区
+  正常显示。
+- 最新自动回归：Windows Tauri 客户端 99 项通过、3 项显式忽略；前端 14 项通过；
+  release 构建设通过。真实 Gemini Live、真实麦克风/屏幕/扬声器、语音打断以及
+  OpenAI Realtime/Qwen Omni 云端连接仍未由这些自动测试替代。
 
 ### Magpie 本机模型代理接入
 
