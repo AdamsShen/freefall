@@ -12,6 +12,9 @@ pub trait DuplexAudio: Send {
     fn next_input(&self) -> Option<Vec<u8>>;
     fn play(&self, generation: u64, pcm: Vec<u8>) -> Result<(), String>;
     fn interrupt(&self, generation: u64);
+    fn select_microphone(&self, _device_id: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
     fn stop(&mut self);
     fn next_diagnostic(&self) -> Option<AudioDiagnostic>;
 }

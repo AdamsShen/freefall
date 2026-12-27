@@ -1,6 +1,8 @@
 //! Continuous shared-mode WASAPI capture and render. COM objects are created,
 //! used and released only on the dedicated audio thread.
 
+pub mod microphone;
+
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -8,20 +10,25 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
-    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole,
-    eRender,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient,
+    IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, MMDeviceEnumerator,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
 };
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects};
-use windows::core::GUID;
+use windows::core::{GUID, HSTRING};
 
 use crate::audio::{AudioDiagnostic, DuplexAudio};
 use crate::live::{BoundedFifo, CHUNK_20MS_BYTES, Encoding, Pcm16Converter, SourceFormat, TARGET_RATE};
+use microphone::{
+    AudioInputDevice, MicrophoneSelectionStatus, MicrophoneSettings, MicrophoneSnapshot, ResolvedMicrophone,
+};
 
 const BUFFER_DURATION_100NS: i64 = 10_000_000;
 const WAIT_MS: u32 = 10;
@@ -35,15 +42,35 @@ pub struct AudioNotice {
     pub detail: String,
 }
 
+/// Active capture route, exposed to callers that need the fallback state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrophoneRoute {
+    pub requested_id: Option<String>,
+    pub active_id: String,
+    pub status: MicrophoneSelectionStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioEndpointReadiness {
+    pub input_count: usize,
+    pub output_count: usize,
+    pub has_default_input: bool,
+    pub has_default_output: bool,
+    pub selected_input_available: bool,
+    pub selected_input_missing: bool,
+}
+
 struct Shared {
     input: Mutex<BoundedFifo<Vec<u8>>>,
     notices: Mutex<BoundedFifo<AudioNotice>>,
     generation: AtomicU64,
     stopping: AtomicBool,
+    microphone: Mutex<Option<MicrophoneRoute>>,
 }
 
 enum RenderCommand {
     Play { generation: u64, pcm: Vec<u8> },
+    SelectMicrophone { preference: Option<String> },
 }
 
 /// Handle to a live WASAPI worker. Calls are non-blocking: PCM enters a
@@ -68,6 +95,10 @@ impl DuplexAudio for WasapiDuplex {
         WasapiDuplex::interrupt(self, generation);
     }
 
+    fn select_microphone(&self, device_id: Option<&str>) -> Result<(), String> {
+        WasapiDuplex::select_microphone(self, device_id)
+    }
+
     fn stop(&mut self) {
         WasapiDuplex::stop(self);
     }
@@ -81,19 +112,29 @@ impl DuplexAudio for WasapiDuplex {
 }
 
 impl WasapiDuplex {
+    /// Start capture with the saved microphone choice (system default if absent).
     pub fn start() -> Result<Self, String> {
+        let selected = microphone::load_selection(&microphone::default_path());
+        Self::start_with_selection(selected)
+    }
+
+    /// Start capture with an explicit choice, without reading the settings file.
+    pub fn start_with_selection(selected_id: Option<String>) -> Result<Self, String> {
+        let selected_id = microphone::normalize_selection(selected_id.as_deref());
         let shared = Arc::new(Shared {
             input: Mutex::new(BoundedFifo::new(MAX_INPUT_CHUNKS)),
             notices: Mutex::new(BoundedFifo::new(MAX_NOTICES)),
             generation: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
+            microphone: Mutex::new(None),
         });
         let (commands, receiver) = mpsc::sync_channel(MAX_RENDER_PACKETS);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker_shared = shared.clone();
+        let worker_selection = selected_id.clone();
         let join = thread::Builder::new()
             .name("freefall-wasapi".into())
-            .spawn(move || audio_thread(worker_shared, receiver, ready_tx))
+            .spawn(move || audio_thread(worker_shared, receiver, ready_tx, worker_selection))
             .map_err(|error| error.to_string())?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
@@ -116,6 +157,11 @@ impl WasapiDuplex {
         self.shared.generation.load(Ordering::SeqCst)
     }
 
+    /// The capture endpoint currently in use and whether the choice fell back.
+    pub fn microphone_route(&self) -> Option<MicrophoneRoute> {
+        self.shared.microphone.lock().ok()?.clone()
+    }
+
     /// Audio thread writes fixed 20 ms chunks into this bounded queue.
     pub fn next_input(&self) -> Option<Vec<u8>> {
         self.shared.input.lock().ok()?.pop()
@@ -132,6 +178,16 @@ impl WasapiDuplex {
         self.commands
             .try_send(RenderCommand::Play { generation, pcm })
             .map_err(|_| "audio render queue is full".to_string())
+    }
+
+    /// Reopen only the capture endpoint on the audio worker. Playback and stop
+    /// generations remain owned by the same worker and continue to apply.
+    pub fn select_microphone(&self, device_id: Option<&str>) -> Result<(), String> {
+        self.commands
+            .try_send(RenderCommand::SelectMicrophone {
+                preference: microphone::normalize_selection(device_id),
+            })
+            .map_err(|_| "audio control queue is full".to_string())
     }
 
     /// This is local and immediate. Even if the worker is blocked in WASAPI,
@@ -193,52 +249,105 @@ struct ActiveEndpoint {
     device_id: String,
 }
 
-fn audio_thread(shared: Arc<Shared>, commands: Receiver<RenderCommand>, ready: SyncSender<Result<(), String>>) {
-    // SAFETY: this dedicated thread initializes and uninitializes its own MTA.
-    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if initialized.is_err() {
-        let _ = ready.send(Err(format!("audio COM initialization failed: {initialized:?}")));
-        return;
+struct ComApartment {
+    owned: bool,
+}
+
+impl ComApartment {
+    fn initialize() -> Result<Self, String> {
+        // SAFETY: the caller thread initializes COM for its own use.
+        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if result.is_ok() {
+            Ok(Self { owned: true })
+        } else if result == RPC_E_CHANGED_MODE {
+            Ok(Self { owned: false })
+        } else {
+            Err(format!("audio COM initialization failed: {result:?}"))
+        }
     }
-    let mut initial = match open_endpoints() {
-        Ok(endpoints) => endpoints,
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: balances this guard's successful CoInitializeEx.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct CaptureState {
+    renderer: RenderBuffer,
+    converter: Pcm16Converter,
+    pending: Vec<u8>,
+    generation: u64,
+}
+
+fn audio_thread(
+    shared: Arc<Shared>,
+    commands: Receiver<RenderCommand>,
+    ready: SyncSender<Result<(), String>>,
+    mut preference: Option<String>,
+) {
+    let _com = match ComApartment::initialize() {
+        Ok(com) => com,
         Err(error) => {
             let _ = ready.send(Err(error));
-            // SAFETY: balances the successful CoInitializeEx above.
-            unsafe { CoUninitialize() };
             return;
         }
     };
+    let mut initial = match open_endpoints(preference.as_deref()) {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    publish_microphone_route(
+        &shared,
+        preference.as_deref(),
+        &initial.capture.device_id,
+        &initial.microphone,
+    );
+    announce_microphone(&shared, &ResolvedMicrophone::system_default(), &initial.microphone);
     let _ = ready.send(Ok(()));
 
-    let mut renderer = RenderBuffer::default();
     let mut capturing = unsafe { initial.capture.client.Start().is_ok() };
     let mut rendering = unsafe { initial.render.client.Start().is_ok() };
-    let mut capture_converter = Pcm16Converter::new(initial.capture.format).unwrap_or_else(|_| {
-        Pcm16Converter::new(SourceFormat {
-            rate: 24_000,
-            channels: 1,
-            encoding: Encoding::I16,
-        })
-        .expect("fixed audio format")
-    });
-    let mut capture_pending = Vec::new();
+    let mut state = CaptureState {
+        renderer: RenderBuffer::default(),
+        converter: capture_converter(initial.capture.format),
+        pending: Vec::new(),
+        generation: shared.generation.load(Ordering::SeqCst),
+    };
     if !capturing || !rendering {
         notice(&shared, "audio_start_failed", "a shared-mode endpoint did not start");
     }
     let mut checked_defaults = Instant::now();
     let mut last_reconnect = Instant::now();
-    let mut current_generation = shared.generation.load(Ordering::SeqCst);
 
     while !shared.stopping.load(Ordering::SeqCst) {
         loop {
             match commands.try_recv() {
                 Ok(RenderCommand::Play { generation, pcm })
-                    if generation == current_generation && capturing && rendering =>
+                    if generation == state.generation && capturing && rendering =>
                 {
-                    renderer.push_pcm16(&pcm, initial.render.format);
+                    state.renderer.push_pcm16(&pcm, initial.render.format);
                 }
                 Ok(RenderCommand::Play { .. }) => {}
+                Ok(RenderCommand::SelectMicrophone { preference: next }) => {
+                    preference = next;
+                    if let Err(error) = adopt_reopened(
+                        &shared,
+                        preference.as_deref(),
+                        &mut initial,
+                        &mut capturing,
+                        &mut rendering,
+                        &mut state,
+                    ) {
+                        notice(&shared, "microphone_reopen_failed", &error);
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     shared.stopping.store(true, Ordering::SeqCst);
@@ -247,9 +356,9 @@ fn audio_thread(shared: Arc<Shared>, commands: Receiver<RenderCommand>, ready: S
             }
         }
         let observed_generation = shared.generation.load(Ordering::SeqCst);
-        if observed_generation != current_generation {
-            current_generation = observed_generation;
-            renderer.clear();
+        if observed_generation != state.generation {
+            state.generation = observed_generation;
+            state.renderer.clear();
             // A hard local interrupt also flushes frames already in WASAPI.
             if rendering {
                 unsafe {
@@ -263,69 +372,79 @@ fn audio_thread(shared: Arc<Shared>, commands: Receiver<RenderCommand>, ready: S
         // SAFETY: both event handles belong to active streams on this thread.
         let _ = unsafe { WaitForMultipleObjects(&[initial.capture.event.0, initial.render.event.0], false, WAIT_MS) };
         if capturing
-            && let Err(error) = drain_capture(
-                &shared,
-                &mut initial.capture,
-                &mut capture_converter,
-                &mut capture_pending,
-            )
+            && let Err(error) = drain_capture(&shared, &mut initial.capture, &mut state.converter, &mut state.pending)
         {
             notice(&shared, "capture_recovering", &error);
-            flush_audio(&shared, &mut renderer);
+            flush_audio(&shared, &mut state.renderer);
             last_reconnect = Instant::now();
-            if let Ok(endpoints) = reopen_and_replace(&mut initial, &mut capturing, &mut rendering) {
-                renderer = RenderBuffer::default();
-                capture_converter = Pcm16Converter::new(initial.capture.format).unwrap();
-                capture_pending.clear();
-                current_generation = shared.generation.load(Ordering::SeqCst);
-                notice(&shared, "audio_recovered", &endpoints);
-            } else {
-                notice(&shared, "audio_silent", "capture and render remain stopped");
+            match adopt_reopened(
+                &shared,
+                preference.as_deref(),
+                &mut initial,
+                &mut capturing,
+                &mut rendering,
+                &mut state,
+            ) {
+                Ok(detail) => notice(&shared, "audio_recovered", &detail),
+                Err(_) => notice(&shared, "audio_silent", "capture and render remain stopped"),
             }
         }
-        if rendering && let Err(error) = fill_render(&mut initial.render, &mut renderer) {
+        if rendering && let Err(error) = fill_render(&mut initial.render, &mut state.renderer) {
             notice(&shared, "render_recovering", &error);
-            flush_audio(&shared, &mut renderer);
+            flush_audio(&shared, &mut state.renderer);
             last_reconnect = Instant::now();
-            if let Ok(endpoints) = reopen_and_replace(&mut initial, &mut capturing, &mut rendering) {
-                renderer = RenderBuffer::default();
-                capture_converter = Pcm16Converter::new(initial.capture.format).unwrap();
-                capture_pending.clear();
-                current_generation = shared.generation.load(Ordering::SeqCst);
-                notice(&shared, "audio_recovered", &endpoints);
-            } else {
-                notice(&shared, "audio_silent", "capture and render remain stopped");
+            match adopt_reopened(
+                &shared,
+                preference.as_deref(),
+                &mut initial,
+                &mut capturing,
+                &mut rendering,
+                &mut state,
+            ) {
+                Ok(detail) => notice(&shared, "audio_recovered", &detail),
+                Err(_) => notice(&shared, "audio_silent", "capture and render remain stopped"),
             }
         }
 
         if (!capturing || !rendering) && last_reconnect.elapsed() >= Duration::from_secs(1) {
             last_reconnect = Instant::now();
-            match reopen_and_replace(&mut initial, &mut capturing, &mut rendering) {
-                Ok(endpoints) => {
-                    renderer = RenderBuffer::default();
-                    capture_converter = Pcm16Converter::new(initial.capture.format).unwrap();
-                    capture_pending.clear();
-                    current_generation = shared.generation.load(Ordering::SeqCst);
-                    notice(&shared, "audio_recovered", &endpoints);
-                }
+            match adopt_reopened(
+                &shared,
+                preference.as_deref(),
+                &mut initial,
+                &mut capturing,
+                &mut rendering,
+                &mut state,
+            ) {
+                Ok(detail) => notice(&shared, "audio_recovered", &detail),
                 Err(error) => notice(&shared, "audio_retry_failed", &error),
             }
         }
 
         if checked_defaults.elapsed() >= Duration::from_millis(500) {
             checked_defaults = Instant::now();
-            match default_ids() {
-                Ok((capture, render)) if capture != initial.capture.device_id || render != initial.render.device_id => {
-                    notice(&shared, "default_device_changed", "reopening the new default endpoints");
-                    if let Ok(endpoints) = reopen_and_replace(&mut initial, &mut capturing, &mut rendering) {
-                        renderer = RenderBuffer::default();
-                        capture_converter = Pcm16Converter::new(initial.capture.format).unwrap();
-                        capture_pending.clear();
-                        current_generation = shared.generation.load(Ordering::SeqCst);
-                        notice(&shared, "audio_recovered", &endpoints);
+            match capture_target(preference.as_deref()) {
+                Ok((capture, resolved, render)) => {
+                    let changed = capture != initial.capture.device_id
+                        || render != initial.render.device_id
+                        || resolved.status != initial.microphone.status;
+                    if changed {
+                        if resolved.status == initial.microphone.status {
+                            notice(&shared, "default_device_changed", "reopening the new default endpoints");
+                        }
+                        match adopt_reopened(
+                            &shared,
+                            preference.as_deref(),
+                            &mut initial,
+                            &mut capturing,
+                            &mut rendering,
+                            &mut state,
+                        ) {
+                            Ok(detail) => notice(&shared, "audio_recovered", &detail),
+                            Err(error) => notice(&shared, "audio_retry_failed", &error),
+                        }
                     }
                 }
-                Ok(_) => {}
                 Err(error) => notice(&shared, "device_query_failed", &error),
             }
         }
@@ -343,8 +462,6 @@ fn audio_thread(shared: Arc<Shared>, commands: Receiver<RenderCommand>, ready: S
         }
     }
     drop(initial);
-    // SAFETY: matches this thread's successful CoInitializeEx.
-    unsafe { CoUninitialize() };
 }
 
 fn notice(shared: &Shared, kind: &str, detail: &str) {
@@ -366,10 +483,112 @@ fn flush_audio(shared: &Shared, renderer: &mut RenderBuffer) {
 struct Endpoints {
     capture: ActiveEndpoint,
     render: ActiveEndpoint,
+    microphone: ResolvedMicrophone,
 }
 
-fn open_endpoints() -> Result<Endpoints, String> {
-    let (capture, render) = open_pair()?;
+fn capture_converter(format: SourceFormat) -> Pcm16Converter {
+    Pcm16Converter::new(format).unwrap_or_else(|_| {
+        Pcm16Converter::new(SourceFormat {
+            rate: 24_000,
+            channels: 1,
+            encoding: Encoding::I16,
+        })
+        .expect("fixed audio format")
+    })
+}
+
+fn adopt_reopened(
+    shared: &Shared,
+    preference: Option<&str>,
+    active: &mut Endpoints,
+    capturing: &mut bool,
+    rendering: &mut bool,
+    state: &mut CaptureState,
+) -> Result<String, String> {
+    let previous = active.microphone.clone();
+    let detail = reopen_and_replace(active, capturing, rendering, preference)?;
+    state.renderer = RenderBuffer::default();
+    state.converter = capture_converter(active.capture.format);
+    state.pending.clear();
+    state.generation = shared.generation.load(Ordering::SeqCst);
+    publish_microphone_route(shared, preference, &active.capture.device_id, &active.microphone);
+    announce_microphone(shared, &previous, &active.microphone);
+    Ok(detail)
+}
+
+fn publish_microphone_route(shared: &Shared, preference: Option<&str>, active_id: &str, resolved: &ResolvedMicrophone) {
+    if let Ok(mut route) = shared.microphone.lock() {
+        *route = Some(MicrophoneRoute {
+            requested_id: preference.map(str::to_string),
+            active_id: active_id.to_string(),
+            status: resolved.status.clone(),
+        });
+    }
+}
+
+fn announce_microphone(shared: &Shared, previous: &ResolvedMicrophone, current: &ResolvedMicrophone) {
+    if previous == current {
+        return;
+    }
+    match &current.status {
+        MicrophoneSelectionStatus::SystemDefault => {}
+        MicrophoneSelectionStatus::Selected { id, name } => {
+            let kind = if matches!(previous.status, MicrophoneSelectionStatus::FallbackToDefault { .. }) {
+                "microphone_restored"
+            } else {
+                "microphone_selected"
+            };
+            notice(shared, kind, &format!("{name} ({id})"));
+        }
+        MicrophoneSelectionStatus::FallbackToDefault { requested_id } => {
+            notice(
+                shared,
+                "microphone_fallback",
+                &format!("selected microphone {requested_id} is not connected; using the system default"),
+            );
+        }
+    }
+}
+
+/// Enumerate active WASAPI capture endpoints with stable ids and default flag.
+pub fn list_input_devices() -> Result<Vec<AudioInputDevice>, String> {
+    let _com = ComApartment::initialize()?;
+    let enumerator = device_enumerator()?;
+    active_input_devices(&enumerator)
+}
+
+/// Full device list, saved selection and effective route for a settings surface.
+pub fn microphone_snapshot(settings: &MicrophoneSettings) -> Result<MicrophoneSnapshot, String> {
+    let devices = list_input_devices()?;
+    Ok(settings.snapshot(&devices))
+}
+
+/// Same snapshot using the persisted default settings path.
+pub fn current_microphone_snapshot() -> Result<MicrophoneSnapshot, String> {
+    let settings = MicrophoneSettings::load(MicrophoneSettings::default_path());
+    microphone_snapshot(&settings)
+}
+
+/// Side-effect-free endpoint inventory used by System Status. It enumerates
+/// active endpoints but does not open audio clients or start a stream.
+pub fn endpoint_readiness(settings: &MicrophoneSettings) -> Result<AudioEndpointReadiness, String> {
+    let _com = ComApartment::initialize()?;
+    let enumerator = device_enumerator()?;
+    let inputs = active_input_devices(&enumerator)?;
+    let outputs = active_endpoint_count(&enumerator, eRender)?;
+    let snapshot = settings.snapshot(&inputs);
+    Ok(AudioEndpointReadiness {
+        input_count: inputs.len(),
+        output_count: outputs,
+        has_default_input: inputs.iter().any(|device| device.is_default),
+        has_default_output: unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.is_ok(),
+        selected_input_available: matches!(snapshot.status, MicrophoneSelectionStatus::Selected { .. }),
+        selected_input_missing: matches!(snapshot.status, MicrophoneSelectionStatus::FallbackToDefault { .. }),
+    })
+}
+
+fn open_endpoints(preference: Option<&str>) -> Result<Endpoints, String> {
+    let (capture, microphone, render) = open_pair(preference)?;
     Ok(Endpoints {
         capture: ActiveEndpoint {
             client: capture.client,
@@ -385,6 +604,7 @@ fn open_endpoints() -> Result<Endpoints, String> {
             format: render.format,
             device_id: render.device_id,
         },
+        microphone,
     })
 }
 
@@ -396,22 +616,67 @@ struct Opened {
     device_id: String,
 }
 
-fn open_pair() -> Result<(Opened, Opened), String> {
-    let capture = open_one(eCapture)?;
-    let render = open_one(eRender)?;
-    Ok((capture, render))
+fn open_pair(preference: Option<&str>) -> Result<(Opened, ResolvedMicrophone, Opened), String> {
+    let (capture, microphone) = open_capture(preference)?;
+    let render = open_render()?;
+    Ok((capture, microphone, render))
 }
 
-fn open_one(flow: windows::Win32::Media::Audio::EDataFlow) -> Result<Opened, String> {
+fn open_capture(preference: Option<&str>) -> Result<(Opened, ResolvedMicrophone), String> {
+    let enumerator = device_enumerator()?;
+    let devices = active_input_devices(&enumerator)?;
+    let resolved = microphone::resolve(preference, &devices);
+    if let Some(id) = resolved.target_id.clone() {
+        let opened = unsafe { enumerator.GetDevice(&HSTRING::from(id.as_str())) }
+            .map_err(|error| error.to_string())
+            .and_then(|device| open_endpoint_device(&device));
+        if let Ok(opened) = opened {
+            return Ok((opened, resolved));
+        }
+        // The endpoint vanished between enumeration and open: use the default.
+        let fallback = default_device_for(&enumerator, eCapture)?;
+        let opened = open_endpoint_device(&fallback)?;
+        let status = MicrophoneSelectionStatus::FallbackToDefault { requested_id: id };
+        return Ok((
+            opened,
+            ResolvedMicrophone {
+                target_id: None,
+                status,
+            },
+        ));
+    }
+    let device = default_device_for(&enumerator, eCapture)?;
+    let opened = open_endpoint_device(&device)?;
+    Ok((opened, resolved))
+}
+
+fn open_render() -> Result<Opened, String> {
+    let enumerator = device_enumerator()?;
+    let device = default_device_for(&enumerator, eRender)?;
+    open_endpoint_device(&device)
+}
+
+fn open_endpoint_device(device: &IMMDevice) -> Result<Opened, String> {
     // Every call is assigned to an interface owned by this thread. No COM
     // interface crosses the thread boundary.
-    let device = default_device(flow)?;
-    let device_id = device_id(&device);
+    let device_id = device_id(device);
     let client: IAudioClient =
         unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|error| format!("audio activate failed: {error}"))?;
     let format_ptr = unsafe { client.GetMixFormat() }.map_err(|error| error.to_string())?;
-    let format = parse_format(format_ptr)?;
-    let event = Event::create()?;
+    let format = match parse_format(format_ptr) {
+        Ok(format) => format,
+        Err(error) => {
+            unsafe { CoTaskMemFree(Some(format_ptr.cast())) };
+            return Err(error);
+        }
+    };
+    let event = match Event::create() {
+        Ok(event) => event,
+        Err(error) => {
+            unsafe { CoTaskMemFree(Some(format_ptr.cast())) };
+            return Err(error);
+        }
+    };
     let initialize = unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -438,7 +703,12 @@ fn open_one(flow: windows::Win32::Media::Audio::EDataFlow) -> Result<Opened, Str
     })
 }
 
-fn reopen_and_replace(active: &mut Endpoints, capturing: &mut bool, rendering: &mut bool) -> Result<String, String> {
+fn reopen_and_replace(
+    active: &mut Endpoints,
+    capturing: &mut bool,
+    rendering: &mut bool,
+    preference: Option<&str>,
+) -> Result<String, String> {
     *capturing = false;
     *rendering = false;
     unsafe {
@@ -447,7 +717,7 @@ fn reopen_and_replace(active: &mut Endpoints, capturing: &mut bool, rendering: &
         let _ = active.render.client.Stop();
         let _ = active.render.client.Reset();
     }
-    let (capture, render) = open_pair()?;
+    let (capture, microphone, render) = open_pair(preference)?;
     let detail = format!(
         "capture={} Hz {} ch; render={} Hz {} ch",
         capture.format.rate, capture.format.channels, render.format.rate, render.format.channels
@@ -466,6 +736,7 @@ fn reopen_and_replace(active: &mut Endpoints, capturing: &mut bool, rendering: &
         format: render.format,
         device_id: render.device_id,
     };
+    active.microphone = microphone;
     *capturing = unsafe { active.capture.client.Start().is_ok() };
     *rendering = unsafe { active.render.client.Start().is_ok() };
     if !*capturing || !*rendering {
@@ -474,27 +745,82 @@ fn reopen_and_replace(active: &mut Endpoints, capturing: &mut bool, rendering: &
     Ok(detail)
 }
 
-fn default_device(flow: windows::Win32::Media::Audio::EDataFlow) -> Result<IMMDevice, String> {
-    let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-        .map_err(|error| format!("audio enumerator failed: {error}"))?;
+fn device_enumerator() -> Result<IMMDeviceEnumerator, String> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        .map_err(|error| format!("audio enumerator failed: {error}"))
+}
+
+fn default_device_for(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<IMMDevice, String> {
     unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
         .map_err(|error| format!("no default audio endpoint: {error}"))
 }
 
-fn device_id(device: &IMMDevice) -> String {
-    let Ok(pointer) = (unsafe { device.GetId() }) else {
-        return "unknown".into();
+fn capture_target(preference: Option<&str>) -> Result<(String, ResolvedMicrophone, String), String> {
+    let enumerator = device_enumerator()?;
+    let devices = active_input_devices(&enumerator)?;
+    let resolved = microphone::resolve(preference, &devices);
+    let desired_capture = match &resolved.target_id {
+        Some(id) => id.clone(),
+        None => device_id(&default_device_for(&enumerator, eCapture)?),
     };
-    let value = unsafe { pointer.to_string() }.unwrap_or_default();
-    unsafe { CoTaskMemFree(Some(pointer.0.cast())) };
-    value
+    let default_render = device_id(&default_device_for(&enumerator, eRender)?);
+    Ok((desired_capture, resolved, default_render))
 }
 
-fn default_ids() -> Result<(String, String), String> {
-    Ok((
-        device_id(&default_device(eCapture)?),
-        device_id(&default_device(eRender)?),
-    ))
+fn active_input_devices(enumerator: &IMMDeviceEnumerator) -> Result<Vec<AudioInputDevice>, String> {
+    let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+        .ok()
+        .map(|device| device_id(&device));
+    let collection: IMMDeviceCollection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }
+        .map_err(|error| format!("audio endpoint enumeration failed: {error}"))?;
+    let count = unsafe { collection.GetCount() }.map_err(|error| error.to_string())?;
+    let mut devices = Vec::new();
+    for index in 0..count {
+        let Ok(device) = (unsafe { collection.Item(index) }) else {
+            continue;
+        };
+        let Some(id) = endpoint_id(&device) else {
+            continue;
+        };
+        let name = device_friendly_name(&device).unwrap_or_else(|| "Microphone".into());
+        let is_default = default_id.as_deref() == Some(id.as_str());
+        devices.push(AudioInputDevice { id, name, is_default });
+    }
+    microphone::disambiguate_names(&mut devices);
+    Ok(devices)
+}
+
+fn active_endpoint_count(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<usize, String> {
+    let collection: IMMDeviceCollection = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }
+        .map_err(|error| format!("audio endpoint enumeration failed: {error}"))?;
+    let count = unsafe { collection.GetCount() }.map_err(|error| error.to_string())?;
+    Ok(count as usize)
+}
+
+fn device_friendly_name(device: &IMMDevice) -> Option<String> {
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    let mut value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+    let pointer = unsafe { PropVariantToStringAlloc(&value) }.ok();
+    let text = pointer.map(|pointer| {
+        let text = unsafe { pointer.to_string() }.unwrap_or_default();
+        unsafe { CoTaskMemFree(Some(pointer.0.cast())) };
+        text
+    });
+    unsafe {
+        let _ = PropVariantClear(&mut value);
+    }
+    text.map(|name| name.trim().to_string()).filter(|name| !name.is_empty())
+}
+
+fn endpoint_id(device: &IMMDevice) -> Option<String> {
+    let pointer = (unsafe { device.GetId() }).ok()?;
+    let value = unsafe { pointer.to_string() }.unwrap_or_default();
+    unsafe { CoTaskMemFree(Some(pointer.0.cast())) };
+    (!value.is_empty()).then_some(value)
+}
+
+fn device_id(device: &IMMDevice) -> String {
+    endpoint_id(device).unwrap_or_else(|| "unknown".into())
 }
 
 fn parse_format(pointer: *const WAVEFORMATEX) -> Result<SourceFormat, String> {
