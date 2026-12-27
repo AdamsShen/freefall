@@ -48,6 +48,31 @@ fn image_copy_obeys_mode_and_requires_the_brain_crop() {
     }
 }
 
+#[test]
+fn ax_fast_path_refuses_fallback_but_checked_line_can_use_native_input() {
+    let (mut client, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    client.capture_once().unwrap();
+    brain.expect("media"); brain.expect("media.frame.meta"); brain.expect("ax.elements");
+    *h.ax_act_fail.borrow_mut() = Some("ax_action_unavailable".into());
+    let base = json!({"cmd_id":"fast","line":"press #1","mode":"background","element":{"table":"t1","n":1},"ax_only":true});
+    let rows = command(&mut brain, &mut client, json!([base]));
+    assert_eq!(rows[0]["error"], "ax_focus_failed");
+    assert!(h.posted.borrow().is_empty());
+    let rows = command(&mut brain, &mut client, json!([
+        {"cmd_id":"checked","line":"press #1","mode":"background","element":{"table":"t1","n":1},"ax_only":false}
+    ]));
+    assert_eq!(rows[0]["observed"]["via"], "pid-events");
+    assert!(!h.posted.borrow().is_empty());
+    h.posted.borrow_mut().clear();
+    *h.ax_act_fail.borrow_mut() = Some("stale_target".into());
+    let rows = command(&mut brain, &mut client, json!([
+        {"cmd_id":"stale","line":"press #1","mode":"background","element":{"table":"t1","n":1},"ax_only":true}
+    ]));
+    assert_eq!(rows[0]["error"], "stale_target");
+    assert!(h.posted.borrow().is_empty());
+}
+
 struct Brain(MemTransport);
 
 impl Brain {

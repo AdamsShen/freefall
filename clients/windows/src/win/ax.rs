@@ -275,7 +275,11 @@ impl Accessibility for WinAx {
         } else {
             None
         };
-        let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
+        let act = uia::plan_act(&e, action, current.as_deref(), self.background).map_err(|error| {
+            if matches!(error.as_str(), "bad_command: element has no press action" | "bad_command: element takes no text") {
+                "ax_action_unavailable".to_string()
+            } else { error }
+        })?;
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {
@@ -300,7 +304,7 @@ impl Accessibility for WinAx {
                     .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
             }
         }
-        .map_err(err("act"))?;
+        .map_err(|_| "ax_action_failed".to_string())?;
         Ok(act.via())
     }
 }

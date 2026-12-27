@@ -1123,7 +1123,30 @@ impl<T: Transport> Client<T> {
             let via = self.post(&c.cmd_id, &events, Some(target))?;
             return Ok(json!({ "via": via, "element": read_back }));
         }
-        let via = self.b.ax.act(target, &current, &action)?;
+        let via = match self.b.ax.act(target, &current, &action) {
+            Ok(via) => via,
+            Err(error) => {
+                // Fast-path AX approval never authorizes a click or keystrokes.
+                // The brain recognizes this exact result and checks the line again.
+                let recoverable = matches!(error.as_str(), "ax_action_unavailable" | "ax_action_failed" | "ax_focus_failed");
+                if c.ax_only == Some(true) && recoverable {
+                    return Err("ax_focus_failed".into());
+                }
+                // Permission/identity/secure refusals must not become pixel actions.
+                if secure || !recoverable {
+                    return Err(error);
+                }
+                let click = Line::Click {
+                    x: current.x + current.w / 2, y: current.y + current.h / 2,
+                    button: lines::Button::Left, count: 1,
+                };
+                let mut events = plan::plan(&click, &m)?;
+                if let AxAction::Insert(text) = &action {
+                    events.extend(plan::plan(&Line::Type { text: text.clone() }, &m)?);
+                }
+                self.post(&c.cmd_id, &events, Some(target))?
+            }
+        };
         self.secure_focus = secure;
         Ok(json!({ "via": via, "element": read_back }))
     }

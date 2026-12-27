@@ -97,6 +97,7 @@ impl Capture for FakeCapture {
 
 #[derive(Default)]
 pub struct FakeAccessibility {
+    pub act_fail: Rc<RefCell<Option<String>>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -114,6 +115,7 @@ impl Accessibility for FakeAccessibility {
         Ok(self.tree.borrow().clone())
     }
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        if let Some(error) = self.act_fail.borrow().clone() { return Err(error); }
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
         self.acted.borrow_mut().push((name, action.clone()));
         Ok(match action {
@@ -216,6 +218,7 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub ax_act_fail: Rc<RefCell<Option<String>>>,
     pub pictures: Rc<RefCell<Vec<Vec<u8>>>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
@@ -251,6 +254,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
+        ax_act_fail: ax.act_fail.clone(),
         pictures: input.pictures.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
