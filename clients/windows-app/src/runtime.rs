@@ -1446,6 +1446,8 @@ fn run(
                         Err("feature is disabled".to_string())
                     } else if !runtime.snapshot.consented || !runtime.snapshot.connected {
                         Err("voice requires an approved connected session".to_string())
+                    } else if !runtime.snapshot.permissions.microphone {
+                        Err("enable microphone access in Permission settings before speaking".to_string())
                     } else if !live_available {
                         Err("Live already owns the audio endpoints".to_string())
                     } else {

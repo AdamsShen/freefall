@@ -109,9 +109,9 @@ pub fn spawn(
         .name("freefall-hotkeys".into())
         .spawn(move || {
             let mut settings = initial;
-            let mut talk_down = is_down(&active.talk.keys);
-            let mut stop_down = active.stop.as_ref().is_some_and(|spec| is_down(&spec.keys));
-            let mut open_down = active.open.as_ref().is_some_and(|spec| is_down(&spec.keys));
+            let mut talk_down = false;
+            let mut stop_down = false;
+            let mut open_down = false;
 
             while !thread_stop.load(Ordering::Relaxed) {
                 let next_settings = store.current();
@@ -119,9 +119,9 @@ pub fn spawn(
                     if let Ok(next) = ActiveShortcuts::parse(&next_settings) {
                         active = next;
                         settings = next_settings;
-                        talk_down = is_down(&active.talk.keys);
-                        stop_down = active.stop.as_ref().is_some_and(|spec| is_down(&spec.keys));
-                        open_down = active.open.as_ref().is_some_and(|spec| is_down(&spec.keys));
+                        talk_down = false;
+                        stop_down = false;
+                        open_down = false;
                     }
                 }
 

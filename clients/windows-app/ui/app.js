@@ -722,6 +722,14 @@ function renderCurrentWork(next) {
   }
   state.textContent = stateLabel;
 
+  const pttHint = byId("ptt-model-hint");
+  if (pttHint) {
+    const sttOff = sttSettingsStatus?.settings?.mode === "off";
+    const microphoneOn = Boolean(next.permissions?.microphone);
+    pttHint.hidden = !(microphoneOn && sttOff);
+    pttHint.textContent = pttHint.hidden ? "" : i18n.t("stt.status.pttBlocked");
+  }
+
   const elapsed = byId("current-work-elapsed");
   if (task?.startedAtMs != null) {
     const end = task.endedAtMs ?? Date.now();
