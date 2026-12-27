@@ -23,21 +23,24 @@ const paneMeta = {
   teaching: ["pane.work", "pane.teaching"],
   history: ["pane.records", "pane.history"],
   models: ["pane.app", "pane.models"],
+  permissions: ["pane.app", "pane.permissions"],
   system: ["pane.app", "pane.system"],
 };
 const buttons = {
-  request: byId("request"),
   approve: byId("approve"),
   deny: byId("deny"),
-  driveRequest: byId("drive-request"),
-  driveApprove: byId("drive-approve"),
-  driveDeny: byId("drive-deny"),
+  homePermissionsOpen: byId("home-permissions-open"),
   quit: byId("quit"),
   historyRefresh: byId("history-refresh"),
   historySearch: byId("history-search"),
   liveOverlay: byId("live-overlay-toggle"),
   liveConsent: byId("live-consent"),
   liveStop: byId("live-stop"),
+  permissionScreen: byId("permission-screen"),
+  permissionMicrophone: byId("permission-microphone"),
+  permissionDrive: byId("permission-drive"),
+  permissionLive: byId("permission-live"),
+  permissionsSave: byId("permissions-save"),
   sessionMode: byId("session-mode"),
   speechEnabled: byId("speech-enabled"),
   speechVoice: byId("speech-voice"),
@@ -275,6 +278,8 @@ let microphoneState = {
   status: { state: "system_default" },
 };
 let microphoneNotice = null;
+let permissionsNotice = null;
+let permissionsDraft = null;
 let sttSettingsStatus = null;
 let sttSettingsNotice = null;
 let localSpeechPollTimer = null;
@@ -3078,7 +3083,9 @@ function render(next) {
   renderDisclosure(next);
   const consent = byId("consent");
   if (next.screenShared) {
-    consent.textContent = i18n.t("home.consent.granted");
+    consent.textContent = i18n.t(
+      next.permissions?.screenShare ? "home.consent.sessionScope" : "home.consent.granted",
+    );
     consent.className = "result ok";
   } else if (next.phase === "denied") {
     consent.textContent = i18n.t("home.consent.denied");
@@ -3093,26 +3100,9 @@ function render(next) {
     consent.className = "result";
   }
 
+  byId("home-disclosure-card").hidden = !next.consentRequired;
   buttons.approve.disabled = busy || !next.consentRequired;
   buttons.deny.disabled = busy || !next.consentRequired;
-  buttons.request.disabled = busy || next.consentRequired || next.screenShared;
-  const wantsDrive = byId("session-mode").value === "drive";
-  byId("drive-consent-card").hidden = !wantsDrive;
-  const driveConsent = byId("drive-consent");
-  if (next.driveConsented) {
-    driveConsent.textContent = i18n.t("drive.granted");
-    driveConsent.className = "result ok";
-  } else if (next.driveConsentRequired) {
-    driveConsent.textContent = i18n.t("drive.pending");
-    driveConsent.className = "result";
-  } else {
-    driveConsent.textContent = i18n.t("drive.notGranted");
-    driveConsent.className = "result";
-  }
-  buttons.driveRequest.disabled =
-    busy || !next.consented || next.driveConsentRequired || next.driveConsented;
-  buttons.driveApprove.disabled = busy || !next.driveConsentRequired;
-  buttons.driveDeny.disabled = busy || (!next.driveConsentRequired && !next.driveConsented);
   const historyCard = byId("history-card");
   historyCard.hidden = !next.features?.historyV2;
   const warning = byId("history-warning");
@@ -3129,6 +3119,8 @@ function render(next) {
   renderProviderHealth(next);
   renderRecentTasks();
   renderLiveSetup();
+  renderHomePermissions(next);
+  renderPermissions(next);
   renderTeaching(next.teaching);
   updateConnectionHint();
   byId("overlay-card").hidden = !next.features?.richOverlay;
@@ -3191,6 +3183,68 @@ function render(next) {
   renderOnboarding();
 }
 
+function renderHomePermissions(next) {
+  const settings = next.permissions ?? {};
+  for (const [id, enabled] of [
+    ["home-permission-screen", settings.screenShare],
+    ["home-permission-microphone", settings.microphone],
+    ["home-permission-drive", settings.drive],
+    ["home-permission-live", settings.live],
+  ]) {
+    const state = byId(id);
+    state.textContent = i18n.t(enabled ? "common.enabled" : "common.disabled");
+    state.className = enabled ? "enabled" : "";
+  }
+  const hint = byId("home-permissions-hint");
+  const needsDrive = buttons.sessionMode.value === "drive" && !next.driveConsented;
+  hint.hidden = !needsDrive;
+  hint.textContent = needsDrive ? i18n.t("home.permissions.driveNeeded") : "";
+}
+
+function permissionDraftFrom(next) {
+  const settings = next.permissions ?? {};
+  return {
+    screenShare: Boolean(settings.screenShare),
+    microphone: Boolean(settings.microphone),
+    drive: Boolean(settings.drive),
+    live: Boolean(settings.live),
+  };
+}
+
+function renderPermissionsStatus(next) {
+  const status = byId("permissions-status");
+  if (permissionsNotice) {
+    status.textContent = permissionsNotice.text;
+    status.className = `result ${permissionsNotice.tone}`;
+  } else {
+    const covered = disclosureIsCovered(next);
+    status.textContent = covered
+      ? i18n.t("permissions.disclosureReady")
+      : i18n.t("permissions.disclosurePending");
+    status.className = covered ? "result ok" : "result";
+  }
+}
+
+function renderPermissions(next) {
+  if (!permissionsDraft) permissionsDraft = permissionDraftFrom(next);
+  const settings = permissionsDraft;
+  buttons.permissionScreen.checked = settings.screenShare;
+  buttons.permissionMicrophone.checked = settings.microphone;
+  buttons.permissionDrive.checked = settings.drive;
+  buttons.permissionLive.checked = settings.live;
+  for (const input of [
+    buttons.permissionScreen,
+    buttons.permissionMicrophone,
+    buttons.permissionDrive,
+    buttons.permissionLive,
+  ]) {
+    input.disabled = busy;
+  }
+  buttons.permissionsSave.disabled = busy;
+  renderPermissionsStatus(next);
+  byId("permissions-disclosure").textContent = (next.disclosureRecipients ?? []).join(" · ");
+}
+
 async function refresh() {
   render(await invoke("get_snapshot"));
 }
@@ -3219,41 +3273,18 @@ async function action(name, command) {
   return completed;
 }
 
-buttons.request.addEventListener("click", () =>
-  action(i18n.t("home.consent.request"), "request_consent"),
-);
+buttons.homePermissionsOpen.addEventListener("click", () => {
+  activatePane("permissions");
+  requestAnimationFrame(() =>
+    byId("permissions-card").scrollIntoView({ block: "start" }),
+  );
+});
 buttons.approve.addEventListener("click", () =>
-  action(i18n.t("home.consent.allow"), "approve_consent"),
+  action(i18n.t("home.disclosure.allow"), "approve_consent"),
 );
 buttons.deny.addEventListener("click", () =>
-  action(i18n.t("home.consent.deny"), "deny_consent"),
+  action(i18n.t("home.disclosure.deny"), "deny_consent"),
 );
-buttons.driveRequest.addEventListener("click", () =>
-  action(i18n.t("drive.request"), "request_drive_consent"),
-);
-buttons.driveApprove.addEventListener("click", async () => {
-  const completed = await action(i18n.t("drive.allow"), "approve_drive_consent");
-  if (
-    completed &&
-    snapshot?.driveConsented &&
-    buttons.sessionMode.value === "drive"
-  ) {
-    await changeSessionMode();
-  }
-});
-buttons.driveDeny.addEventListener("click", async () => {
-  await action(i18n.t("drive.deny"), "deny_drive_consent");
-  if (buttons.sessionMode.value === "drive" && !snapshot?.driveConsented) {
-    const safeMode =
-      snapshot?.sessionMode && modeKeys[snapshot.sessionMode]
-        ? snapshot.sessionMode
-        : "dry-run";
-    requestedSessionMode = null;
-    appliedSessionMode = safeMode;
-    buttons.sessionMode.value = safeMode;
-    render(snapshot);
-  }
-});
 buttons.quit.addEventListener("click", () => invoke("finish_poc", { code: 0 }));
 buttons.minimizeToOrb.addEventListener("click", async () => {
   if (busy) return;
@@ -3474,6 +3505,59 @@ buttons.liveOverlay.addEventListener("change", () =>
 );
 buttons.liveConsent.addEventListener("click", () => action(i18n.t("live.consent"), "live_consent"));
 buttons.liveStop.addEventListener("click", () => action(i18n.t("live.stop"), "live_stop"));
+buttons.permissionsSave.addEventListener("click", async () => {
+  busy = true;
+  permissionsNotice = null;
+  render(snapshot);
+  try {
+    const result = await invoke("save_permissions", {
+      settings: {
+        screenShare: buttons.permissionScreen.checked,
+        microphone: buttons.permissionMicrophone.checked,
+        drive: buttons.permissionDrive.checked,
+        live: buttons.permissionLive.checked,
+      },
+    });
+    permissionsDraft = null;
+    permissionsNotice = { text: i18n.t("permissions.saved"), tone: "ok" };
+    render(result);
+  } catch (error) {
+    const message = String(error);
+    const needsDisclosure = message.includes("confirm the current data recipients");
+    permissionsNotice = {
+      text: needsDisclosure
+        ? i18n.t("permissions.requiresDisclosure")
+        : i18n.t("permissions.saveFailed", { error: message }),
+      tone: "bad",
+    };
+    if (needsDisclosure) {
+      try {
+        render(await invoke("request_consent"));
+      } catch {}
+    }
+  } finally {
+    finishBusy();
+  }
+});
+for (const input of [
+  buttons.permissionScreen,
+  buttons.permissionMicrophone,
+  buttons.permissionDrive,
+  buttons.permissionLive,
+]) {
+  input.addEventListener("change", (event) => {
+    if (!permissionsDraft) permissionsDraft = permissionDraftFrom(snapshot);
+    const draftKey = {
+      "permission-screen": "screenShare",
+      "permission-microphone": "microphone",
+      "permission-drive": "drive",
+      "permission-live": "live",
+    }[event.currentTarget.id];
+    permissionsDraft[draftKey] = event.currentTarget.checked;
+    permissionsNotice = null;
+    renderPermissionsStatus(snapshot);
+  });
+}
 async function saveSpeechSettings() {
   const current = snapshot?.speech ?? {};
   const settings = {

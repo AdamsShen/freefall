@@ -50,6 +50,10 @@
               <span class="nav-icon" aria-hidden="true">⇄</span>
               <span><strong data-i18n="nav.models.title">模型服务</strong><small data-i18n="nav.models.description">Magpie 与 Live 提供商</small></span>
             </button>
+            <button class="nav-item" type="button" data-pane="permissions" aria-label="权限设置：屏幕、键鼠、Live 与麦克风" data-tip="权限设置：屏幕、键鼠、Live 与麦克风" data-i18n-attr="aria-label:nav.permissions.aria;data-tip:nav.permissions.aria">
+              <span class="nav-icon" aria-hidden="true">◈</span>
+              <span><strong data-i18n="nav.permissions.title">权限设置</strong><small data-i18n="nav.permissions.description">屏幕、键鼠、Live 与麦克风</small></span>
+            </button>
             <button class="nav-item" type="button" data-pane="system" aria-label="系统状态：诊断与退出" data-tip="系统状态：诊断与退出" data-i18n-attr="aria-label:nav.system.aria;data-tip:nav.system.aria">
               <span class="nav-icon" aria-hidden="true">⚙</span>
               <span><strong data-i18n="nav.system.title">系统状态</strong><small data-i18n="nav.system.description">诊断与退出</small></span>
@@ -115,13 +119,29 @@
         </div>
       </section>
 
-      <section class="card consent-card" data-pane="home">
+      <section id="home-permissions-card" class="card compact home-permissions-card" data-pane="home">
         <div>
-          <p class="eyebrow" data-i18n="home.consent.eyebrow">屏幕共享</p>
-          <h2 data-i18n="home.consent.title">允许 Freefall 查看屏幕</h2>
-          <p class="copy" data-i18n="home.consent.body">
-            只有你明确允许后才会开始共享。你可以拒绝，拒绝后不会发送屏幕内容，也不会启动需要屏幕的会话。
-          </p>
+          <p class="eyebrow" data-i18n="home.permissions.eyebrow">权限</p>
+          <h2 data-i18n="home.permissions.title">权限设置在同一个地方管理</h2>
+          <p class="copy" data-i18n="home.permissions.body">屏幕、麦克风、键鼠和 Live 的持久开关集中在权限设置页，这里只显示当前状态。</p>
+          <div class="permission-summary" aria-live="polite">
+            <span><strong data-i18n="permissions.screenShort">屏幕</strong><small id="home-permission-screen"></small></span>
+            <span><strong data-i18n="permissions.microphoneShort">麦克风</strong><small id="home-permission-microphone"></small></span>
+            <span><strong data-i18n="permissions.driveShort">键鼠</strong><small id="home-permission-drive"></small></span>
+            <span><strong data-i18n="permissions.liveShort">Live</strong><small id="home-permission-live"></small></span>
+          </div>
+          <p id="home-permissions-hint" class="notice" hidden></p>
+        </div>
+        <div class="actions">
+          <button id="home-permissions-open" class="primary" data-i18n="home.permissions.open">打开权限设置</button>
+        </div>
+      </section>
+
+      <section id="home-disclosure-card" class="card consent-card" data-pane="home" hidden>
+        <div>
+          <p class="eyebrow" data-i18n="home.disclosure.eyebrow">数据接收方确认</p>
+          <h2 data-i18n="home.disclosure.title">确认新的数据接收方</h2>
+          <p class="copy" data-i18n="home.disclosure.body">数据接收方已经变化。确认后会恢复你在权限设置中已开启的能力；暂不允许会停止当前共享。</p>
           <div class="disclosure">
             <strong data-i18n="disclosure.title">当前配置的数据接收方</strong>
             <ul id="disclosure-recipients"></ul>
@@ -129,11 +149,10 @@
           </div>
         </div>
         <div class="actions">
-          <button id="request" class="primary" data-i18n="home.consent.request">开始授权</button>
-          <button id="approve" disabled data-i18n="home.consent.allow">允许共享</button>
-          <button id="deny" disabled data-i18n="home.consent.deny">暂不共享</button>
+          <button id="approve" class="primary" disabled data-i18n="home.disclosure.allow">确认并继续</button>
+          <button id="deny" disabled data-i18n="home.disclosure.deny">暂不允许</button>
         </div>
-        <p id="consent" class="result" data-i18n="home.consent.notGranted">尚未授权</p>
+        <p id="consent" class="result" data-i18n="home.disclosure.pending">等待确认</p>
       </section>
 
       <section class="card" data-pane="home">
@@ -264,22 +283,6 @@
             <p class="muted" data-i18n="recent.loading">正在读取最近任务…</p>
           </div>
         </section>
-      </section>
-
-      <section id="drive-consent-card" class="card confirm-card" data-pane="global" hidden>
-        <div>
-          <p class="eyebrow" data-i18n="drive.eyebrow">键鼠控制授权</p>
-          <h2 data-i18n="drive.title">允许当前会话操作键鼠</h2>
-          <p class="copy" data-i18n="drive.body">
-            操控模式可以点击、输入和发送快捷键。这项授权与屏幕共享分开；拒绝不会影响预演或引导模式。
-          </p>
-        </div>
-        <div class="actions">
-          <button id="drive-request" data-i18n="drive.request">开始授权</button>
-          <button id="drive-approve" class="primary" disabled data-i18n="drive.allow">允许操作键鼠</button>
-          <button id="drive-deny" disabled data-i18n="drive.deny">暂不允许</button>
-        </div>
-        <p id="drive-consent" class="result" data-i18n="drive.none">尚未授权键鼠控制</p>
       </section>
 
       <section id="confirm-card" class="card confirm-card" data-pane="global" hidden>
@@ -866,6 +869,39 @@
           </select>
         </label>
         <p id="language-resolved" class="muted"></p>
+      </section>
+
+      <section id="permissions-card" class="card settings-card" data-pane="permissions">
+        <div>
+          <p class="eyebrow" data-i18n="permissions.eyebrow">持久授权</p>
+          <h2 data-i18n="permissions.title">权限设置</h2>
+          <p class="copy" data-i18n="permissions.body">
+            在这里一次开启并确认后，屏幕共享、键鼠控制、Live 数据接收方和麦克风授权会持续生效，直到你关闭对应开关。首次使用或数据接收方变化仍需确认；关闭开关会立即停止对应能力。
+          </p>
+        </div>
+        <div class="permission-toggles">
+          <label class="permission-toggle">
+            <input id="permission-screen" type="checkbox">
+            <span data-i18n="permissions.screen">允许 Freefall 查看屏幕</span>
+          </label>
+          <label class="permission-toggle">
+            <input id="permission-microphone" type="checkbox">
+            <span data-i18n="permissions.microphone">允许 Live 与按住说话使用麦克风</span>
+          </label>
+          <label class="permission-toggle">
+            <input id="permission-drive" type="checkbox">
+            <span data-i18n="permissions.drive">允许 Freefall 操作键鼠</span>
+          </label>
+          <label class="permission-toggle">
+            <input id="permission-live" type="checkbox">
+            <span data-i18n="permissions.live">允许 Live 实时语音与画面接收方</span>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="permissions-save" class="primary" data-i18n="permissions.save">保存权限设置</button>
+        </div>
+        <p id="permissions-status" class="result" aria-live="polite"></p>
+        <p id="permissions-disclosure" class="muted"></p>
       </section>
 
       <section class="card compact" data-pane="system">

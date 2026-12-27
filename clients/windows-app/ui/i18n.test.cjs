@@ -300,13 +300,16 @@ test("Live has one overlay switch on Home and mode changes reconnect without rep
   assert.match(
     app,
     /requestedMode === "drive" && !snapshot\.driveConsented[\s\S]*?render\(snapshot\);[\s\S]*?return;/,
-    "Drive must expose its separate authorization card before reconnecting",
+    "Drive must preserve the requested mode while persistent permissions are still off",
   );
   assert.match(
     app,
-    /driveApprove\.addEventListener\("click", async \(\) =>[\s\S]*?approve_drive_consent[\s\S]*?changeSessionMode\(\)/,
-    "approving Drive control must continue the requested mode change",
+    /const needsDrive = buttons\.sessionMode\.value === "drive" && !next\.driveConsented/,
+    "Home must explain when Drive still needs persistent permission",
   );
+  assert.match(app, /home\.permissions\.driveNeeded/);
+  assert.match(app, /buttons\.homePermissionsOpen\.addEventListener\("click",[\s\S]*?activatePane\("permissions"\)/);
+  assert.doesNotMatch(html, /id="drive-consent-card"/);
   assert.match(app, /async function setLiveEnabled\(enabled\)[\s\S]*?if \(enabled\)[\s\S]*?connectFromControls\(\)[\s\S]*?invoke\("live_start"\)/);
   assert.doesNotMatch(app, /buttons\.liveStart/);
 });
@@ -356,7 +359,7 @@ test("work modes show the effective session and Drive revocation stops the activ
   assert.match(
     app,
     /requestedMode === "drive" && !snapshot\.driveConsented[\s\S]*?render\(snapshot\);[\s\S]*?return;/,
-    "the Drive authorization card must remain visible while the active session is still dry-run",
+    "the requested Drive mode must remain pending while the active session is still dry-run",
   );
   assert.match(app, /const applied = await invoke\("connect_session", settings\)/);
   assert.match(app, /const effectiveMode = applied\?\.sessionMode \?\? settings\.mode/);
@@ -370,9 +373,9 @@ test("work modes show the effective session and Drive revocation stops the activ
     app,
     /byId\("private-target"\)\.addEventListener\("change",[\s\S]{0,180}changeSessionMode\(\)/,
   );
-  const driveDeny = app.match(/buttons\.driveDeny\.addEventListener\("click"[\s\S]*?\n\}\);/)?.[0] ?? "";
-  assert.match(driveDeny, /deny_drive_consent/);
-  assert.match(driveDeny, /snapshot\?\.sessionMode/);
+  assert.doesNotMatch(html, /id="drive-consent-card"/);
+  assert.doesNotMatch(app, /buttons\.driveRequest|buttons\.driveApprove|buttons\.driveDeny/);
+  assert.match(app, /home\.permissions\.driveNeeded/);
 
   assert.match(html, /id="private-target"[\s\S]{0,280}data-i18n="home\.connect\.targetHint"/);
   assert.match(catalog.languages["zh-CN"]["home.connect.targetHint"], /所有模式/);
@@ -533,6 +536,87 @@ test("microphone preferences persist a stable endpoint and expose fallback witho
   );
   assert.match(main, /fn save_microphone_selection[\s\S]{0,700}state\.controller\.select_microphone/);
   assert.match(runtime, /RuntimeCommand::SelectMicrophone[\s\S]{0,300}audio\.select_microphone/);
+});
+
+test("persistent permission settings cover screen, microphone, drive, and Live", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const runtime = fs.readFileSync(path.join(__dirname, "..", "src", "runtime.rs"), "utf8");
+  const store = fs.readFileSync(path.join(__dirname, "..", "src", "permissions_store.rs"), "utf8");
+  for (const id of [
+    "permission-screen",
+    "permission-microphone",
+    "permission-drive",
+    "permission-live",
+    "permissions-save",
+    "permissions-status",
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `missing permission control ${id}`);
+  }
+  assert.match(html, /data-pane="permissions"/);
+  assert.match(app, /invoke\("save_permissions",\s*\{\s*settings:/);
+  assert.match(app, /renderPermissions\(next\)/);
+  assert.match(main, /fn permissions_get/);
+  assert.match(main, /fn save_permissions/);
+  assert.match(main, /permissions_store::load\(&state\.permissions_path\)/);
+  assert.match(main, /stop_permissions_if_running\(&state\)/);
+  assert.match(runtime, /RuntimeCommand::SetPermissions/);
+  assert.match(store, /version: u32/);
+  assert.match(store, /permissions_round_trip_and_default_when_missing/);
+});
+
+test("Home shows one permission summary while recipient confirmation stays conditional", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const styles = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  for (const id of [
+    "home-permissions-card",
+    "home-permissions-open",
+    "home-permission-screen",
+    "home-permission-microphone",
+    "home-permission-drive",
+    "home-permission-live",
+    "home-permissions-hint",
+    "home-disclosure-card",
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `missing Home permission element ${id}`);
+  }
+  assert.doesNotMatch(html, /id="request"/);
+  assert.doesNotMatch(html, /id="drive-consent-card"/);
+  assert.match(html, /id="home-disclosure-card"[^>]*hidden/);
+  assert.match(app, /byId\("home-disclosure-card"\)\.hidden = !next\.consentRequired/);
+  assert.match(
+    app,
+    /buttons\.homePermissionsOpen\.addEventListener\("click",[\s\S]{0,220}activatePane\("permissions"\)/,
+  );
+  assert.match(app, /home\.permissions\.driveNeeded/);
+  assert.match(
+    app,
+    /const needsDisclosure = message\.includes\("confirm the current data recipients"\);[\s\S]{0,520}render\(await invoke\("request_consent"\)\);/,
+    "a blocked save must create the minimal recipient confirmation request",
+  );
+  assert.match(styles, /\.home-permissions-card \.permission-summary/);
+});
+
+test("permission checkboxes keep an editable draft instead of snapping back to the snapshot", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const styles = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  const changeHandler =
+    app.match(/input\.addEventListener\("change", \(event\) => \{[\s\S]*?\n  \}\);/)?.[0] ?? "";
+  assert.ok(changeHandler, "permission change handler must exist");
+  assert.match(changeHandler, /permissionsDraft\[draftKey\] = event\.currentTarget\.checked;/);
+  assert.match(changeHandler, /renderPermissionsStatus\(snapshot\);/);
+  assert.doesNotMatch(
+    changeHandler,
+    /renderPermissions\(snapshot\)/,
+    "re-rendering checked state from the old snapshot makes the checkbox appear unclickable",
+  );
+  assert.match(app, /if \(!permissionsDraft\) permissionsDraft = permissionDraftFrom\(next\);/);
+  assert.match(app, /permissionsDraft = null;[\s\S]{0,160}render\(result\);/);
+  assert.match(html, /id="permission-screen"[^>]*type="checkbox"|type="checkbox"[^>]*id="permission-screen"/);
+  assert.match(styles, /\.permission-toggle input:checked::after/);
 });
 
 test("automatic brain start is configurable without passing keys to external services", () => {
