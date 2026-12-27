@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Input, Opened};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -319,6 +319,15 @@ impl Input for WinInput {
 
     fn open(&mut self, name: &str, mode: Mode) -> Result<&'static str, String> {
         super::open::open(name, mode)
+    }
+
+    fn open_detailed(&mut self, name: &str, mode: Mode) -> Result<Opened, String> {
+        let opened = super::open::open_detailed(name, mode)?;
+        Ok(Opened {
+            via: "shell",
+            kind: Some(opened.kind.as_str()),
+            app_name: opened.app_name,
+        })
     }
 
     fn held(&self) -> Vec<String> {

@@ -49,6 +49,21 @@ fn image_copy_obeys_mode_and_requires_the_brain_crop() {
 }
 
 #[test]
+fn open_reports_what_it_opened_so_the_brain_can_name_the_app() {
+    // The brain reads `observed.open` (app/folder/url/draft) and
+    // `observed.opened_app`; without them it re-opens the same app every
+    // turn in Background mode (public benchmark).
+    let (mut client, mut brain, h) = session(Mode::Background, true);
+    let rows = command(&mut brain, &mut client, json!([
+        {"cmd_id":"open", "line":"open \"FixtureApp\"", "mode":"background"}
+    ]));
+    assert_eq!(rows[0]["ok"], true);
+    assert_eq!(rows[0]["observed"]["open"], "app");
+    assert_eq!(rows[0]["observed"]["opened_app"], "FixtureApp");
+    assert_eq!(*h.opened.borrow(), vec![(Mode::Background, "FixtureApp".to_string())]);
+}
+
+#[test]
 fn ax_fast_path_refuses_fallback_but_checked_line_can_use_native_input() {
     let (mut client, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
@@ -1022,7 +1037,10 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     assert_eq!(r[0]["error"], json!("off_target_app"));
     let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
     assert_eq!(r[0]["ok"], json!(true));
-    assert_eq!(r[0]["observed"], json!({"via": "shell"}));
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "shell", "open": "app", "opened_app": "fixtureapp.exe"})
+    );
     assert_eq!(h.opened.borrow().as_slice(), &[(Mode::Background, "fixtureapp.exe".to_string())]);
     assert!(h.posted.borrow().is_empty());
 }

@@ -144,11 +144,86 @@ fn shell_execute(file: &str, mode: Mode) -> Result<(), String> {
     }
 }
 
+/// What an `open` opened, in the words the brain understands
+/// (`docs/PROTOCOL.md`): a URL, a mail draft, an app or a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenKind {
+    App,
+    Folder,
+    Url,
+    Draft,
+}
+
+impl OpenKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpenKind::App => "app",
+            OpenKind::Folder => "folder",
+            OpenKind::Url => "url",
+            OpenKind::Draft => "draft",
+        }
+    }
+}
+
+/// What was opened, and the name of the app that came up (Drive only).
+pub struct Opened {
+    pub kind: OpenKind,
+    pub app_name: Option<String>,
+}
+
+/// The kind of target a name resolves to: a link, a known folder, a path
+/// that exists on disk, a Start menu shortcut, or a plain app name.
+fn kind_of(name: &str, file: &str) -> OpenKind {
+    let target = name.trim().trim_matches('"');
+    if is_link(target) {
+        return if target.to_ascii_lowercase().starts_with("mailto:") {
+            OpenKind::Draft
+        } else {
+            OpenKind::Url
+        };
+    }
+    if known_folder(target).is_some() {
+        return OpenKind::Folder;
+    }
+    let path = PathBuf::from(target);
+    if path.is_dir() {
+        return OpenKind::Folder;
+    }
+    if path.exists() {
+        return OpenKind::App;
+    }
+    if unique_shortcut(target, start_menu_shortcuts()).is_some() {
+        return OpenKind::App;
+    }
+    let _ = file;
+    OpenKind::App
+}
+
+/// The display name of the app a shortcut or executable points at, so the
+/// brain can name the app that came up (as the Mac client does).
+fn app_name_for(file: &str) -> Option<String> {
+    let path = PathBuf::from(file);
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        return path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
+    }
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        return path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
+    }
+    None
+}
+
 pub fn open(name: &str, mode: Mode) -> Result<&'static str, String> {
+    open_detailed(name, mode).map(|_| "shell")
+}
+
+/// `open`, with what it opened: the kind for the brain and, in Drive, the
+/// name of the app that came up.
+pub fn open_detailed(name: &str, mode: Mode) -> Result<Opened, String> {
     if mode.posts_nothing() {
         return Err("bad_command: nothing opens in this mode".into());
     }
     let file = resolve(name).map_err(|_| format!("open_not_found: {name}"))?;
+    let kind = kind_of(name, &file);
     shell_execute(&file, mode).map_err(|error| {
         if is_link(name) || Path::new(&file).exists() {
             error
@@ -156,7 +231,11 @@ pub fn open(name: &str, mode: Mode) -> Result<&'static str, String> {
             format!("open_not_found: {name}")
         }
     })?;
-    Ok("shell")
+    let app_name = match mode {
+        Mode::Drive if kind == OpenKind::App => app_name_for(&file),
+        _ => None,
+    };
+    Ok(Opened { kind, app_name })
 }
 
 #[cfg(test)]

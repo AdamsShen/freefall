@@ -16,6 +16,20 @@ pub struct Frame {
     pub owner: Option<TargetBinding>,
 }
 
+/// What an `open` opened, in the words the brain understands
+/// (`docs/PROTOCOL.md`): a URL, a mail draft, an app or a folder. A backend
+/// that cannot tell leaves the kind empty and the brain uses the name it
+/// asked for instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Opened {
+    /// How the client opened it (`shell`, `workspace`, ...).
+    pub via: &'static str,
+    /// `app`, `folder`, `url`, `draft` or empty when the client cannot tell.
+    pub kind: Option<&'static str>,
+    /// The display name of the app that came up (Drive mode).
+    pub app_name: Option<String>,
+}
+
 pub trait Capture {
     /// Re-read the display layout before bounds are used for a frame
     /// (#748). Default: no-op for backends that already read live
@@ -82,6 +96,13 @@ pub trait Input {
     /// Dry-run and guide are refused by the session before this is called.
     fn open(&mut self, _name: &str, _mode: Mode) -> Result<&'static str, String> {
         Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+    /// `open`, with what it opened: the kind the brain understands and, in
+    /// Drive, the name of the app that came up. A backend that cannot tell
+    /// leaves the kind empty; the brain then uses the name it asked for.
+    fn open_detailed(&mut self, name: &str, mode: Mode) -> Result<Opened, String> {
+        let via = self.open(name, mode)?;
+        Ok(Opened { via, ..Opened::default() })
     }
     /// Write the brain-cropped PNG to the native image clipboard. No capture.
     fn copy_picture(&mut self, _png: &[u8]) -> Result<&'static str, String> {

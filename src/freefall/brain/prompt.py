@@ -301,7 +301,7 @@ def system_prompt(
         )
     elif app_client and not guide and platform == "windows":
         prompt = prompt.replace(_WINDOWS_START_LINE, _WINDOWS_OPEN_LINES).replace(
-            "wait MS ", OPEN_APP_COMMAND_LINE + "wait MS ", 1
+            "wait MS ", WINDOWS_OPEN_COMMAND_LINE + "wait MS ", 1
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")

@@ -1028,8 +1028,15 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        let via = self.b.input.open(name, self.cfg.mode)?;
-        Ok(json!({ "via": via }))
+        let opened = self.b.input.open_detailed(name, self.cfg.mode)?;
+        let mut observed = json!({ "via": opened.via });
+        if let Some(kind) = opened.kind {
+            observed["open"] = json!(kind);
+        }
+        if let Some(app) = opened.app_name {
+            observed["opened_app"] = json!(app);
+        }
+        Ok(observed)
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

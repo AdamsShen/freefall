@@ -123,6 +123,29 @@ BACKGROUND_OPENED = (
     "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
     "again to bring it forward; carry on with the task, or write done if opening it was the task."
 )
+# Told after an app opened in Drive mode (the client said `open: app`).
+# Drive does bring the app forward, so the next screenshot shows it in front
+# and the model can see the task is done. Without this the model opened the
+# same app turn after turn until the turn limit ("open Notepad" ten times,
+# Windows acceptance 2026-12-27): the screenshot alone does not say that
+# the app it asked for is the one now in front.
+DRIVE_OPENED = (
+    "{line} ran and brought {app} to the front. Do not open it again: the app is "
+    "already in front now. Carry on with the task, or write done if opening it was the task."
+)
+# Told after a link opened in Drive mode. The browser came forward with it,
+# but the model has no reason to know that from the screenshot alone, and
+# opened the same link turn after turn ("open https://github.com" eight times,
+# Windows acceptance 2026-12-27).
+DRIVE_OPENED_LINK = (
+    "{line} ran and opened the link in the browser. Do not open it again: the page is "
+    "already there. Carry on with the task, or write done if opening it was the task."
+)
+# Told after a folder opened in Drive mode.
+DRIVE_OPENED_FOLDER = (
+    "{line} ran and opened the folder. Do not open it again: the folder is already there. "
+    "Carry on with the task, or write done if opening it was the task."
+)
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -1823,7 +1846,8 @@ class Brain:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
             # A URL names a resource, not the browser or mail app that handles it.
-            if SCHEME.match(cmd.args["text"].strip()):
+            is_link = bool(SCHEME.match(cmd.args["text"].strip()))
+            if is_link:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
@@ -1833,6 +1857,17 @@ class Brain:
                 # model opened the app again and again ("switch to safari"
                 # repeated for 23 s, public benchmark).
                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
+            elif self._drive_mode() and res.opened_kind == "app" and self._opened:
+                # Drive brings the app forward, so the next screenshot shows it.
+                # The model still has no reason to believe the open did what it
+                # asked, and repeated the same line until the turn limit
+                # (Windows acceptance 2026-12-27). Say that it ran, and that
+                # opening it again is not what is needed.
+                self.feedback.append(DRIVE_OPENED.format(line=cmd.as_written, app=self._opened))
+            elif self._drive_mode() and res.opened_kind == "url":
+                self.feedback.append(DRIVE_OPENED_LINK.format(line=cmd.as_written))
+            elif self._drive_mode() and res.opened_kind == "folder":
+                self.feedback.append(DRIVE_OPENED_FOLDER.format(line=cmd.as_written))
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1847,6 +1882,12 @@ class Brain:
         # button went down, not where the plan dropped it.
         if self.stops_on_refused_line and (cmd.verb in MUTATING or cmd.verb == "release"):
             self.killswitch.trigger(why)
+
+    def _drive_mode(self) -> bool:
+        """Drive: the mode that acts on the whole screen with the user's
+        pointer and keyboard. Dry-run and Guide post nothing, Background acts
+        inside one app."""
+        return not self.cfg.dry_run and not self.cfg.guide and not self.cfg.background
 
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
         """Hand one instruction to the pointer lane; gate and run each line it returns."""

@@ -379,6 +379,10 @@ class WireSink(Executor):
 # the real pointer and keyboard are in play.
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
+# Refusals that only an `open` line can produce. An `open` posts no pointer
+# or keyboard events, so the screen and the user's input are untouched and
+# the model may try another name (recoverable in Drive too).
+OPEN_ONLY_REFUSALS = frozenset({"open_not_found"})
 
 RECOVERY_HINTS = {
     "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
@@ -407,9 +411,22 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    hint = RECOVERY_HINTS.get(error.split(":")[0].strip())
+    if hint is None:
+        return None
+    if mode in ("background", "dry-run"):
+        return hint
+    # Drive stops on a refused line, because the real pointer and keyboard
+    # are in play and a refused line may have moved them. An `open` is the
+    # exception: it posts no pointer or keyboard events at all, so nothing
+    # moved and the model may try another name (Windows acceptance
+    # 2026-12-27: `open "WeChat"` on a machine where the app is 微信 ended
+    # the task, while the model could have used the name it was given).
+    if error.split(":")[0].strip() in OPEN_ONLY_REFUSALS and mode == "drive":
+        return hint
+    return None
 
 
 def client_to_session(at, frame):
