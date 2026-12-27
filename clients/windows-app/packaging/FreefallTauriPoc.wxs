@@ -2,7 +2,7 @@
   <Package
       Name="Freefall"
       Manufacturer="Freefall"
-      Version="0.1.0"
+      Version="$(var.Version)"
       UpgradeCode="7D2BBE04-72D0-4E54-992D-8BD39F73033A"
       Scope="perUser"
       Compressed="yes">
@@ -13,14 +13,19 @@
       <Directory Id="INSTALLFOLDER" Name="Freefall" />
     </StandardDirectory>
 
-    <DirectoryRef Id="INSTALLFOLDER">
-      <Component Id="Application" Guid="C6EE4900-F2E4-4A27-9873-A34164631B22">
-        <File Id="FreefallApp" Source="$(var.StageDir)\freefall-windows-app.exe" KeyPath="yes" />
-      </Component>
-    </DirectoryRef>
+    <!-- Stage layout:
+           bin\freefall-windows-app.exe
+           brain\python\python.exe
+           brain\python\Lib\site-packages\...
+         brain_service derives the install root from the executable's parent's
+         parent, so the client stays in bin\ and the bundled runtime stays in
+         brain\python\. -->
+    <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\**" />
+    </ComponentGroup>
 
     <Feature Id="Main" Title="Freefall" Level="1">
-      <ComponentRef Id="Application" />
+      <ComponentGroupRef Id="Staged" />
     </Feature>
 
     <Property Id="WV2_MACHINE32">
@@ -51,7 +56,7 @@
           Bitness="default" />
     </Property>
 
-    <Binary Id="WebView2Bootstrapper" SourceFile="$(var.StageDir)\MicrosoftEdgeWebView2Setup.exe" />
+    <Binary Id="WebView2Bootstrapper" SourceFile="$(var.Bootstrapper)" />
     <CustomAction
         Id="InstallWebView2"
         BinaryRef="WebView2Bootstrapper"
