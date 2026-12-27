@@ -19,6 +19,7 @@ import json
 import re
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -62,6 +63,30 @@ PLAYBACK_SLACK_S = 1.0
 NOT_PLAYING = float("-inf")
 BARGED_IN = "stopped: the user started talking over you"
 HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
+# Agent speech heard again by the mic can be transcribed as user speech and
+# interrupt the very action the agent is performing. Keep a short window of
+# what it just said, plus the playback tail, to tell that echo from the user.
+ECHO_MEMORY_S = 6.0
+ECHO_TAIL_S = 0.5
+ECHO_MIN_OVERLAP = 3
+
+
+def _echo_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", text.lower()) if len(w) > 1}
+
+
+def _echo_overlap(text: str, recent: list[str]) -> bool:
+    words = _echo_words(text)
+    if not words:
+        return False
+    for prior in recent:
+        prior_words = _echo_words(prior)
+        shared = words & prior_words
+        if len(shared) >= ECHO_MIN_OVERLAP or (
+            len(words) >= 2 and len(shared) / len(words) >= 0.6 and len(shared) / len(prior_words) >= 0.6
+        ):
+            return True
+    return False
 
 TOOLS = [
     ToolSpec(
@@ -140,6 +165,7 @@ class LiveMetrics:
     decisions: int = 0
     decision_tokens: int = 0
     interrupts: int = 0
+    echo_suppressed: int = 0
     errors: list[str] = field(default_factory=list)
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
 
@@ -310,6 +336,12 @@ class LiveAgent:
         self.duplex = getattr(backend, "full_duplex", False) is True
         self.playing_until = NOT_PLAYING  # session clock: estimated end of the voice sent
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
+        self._recent_agent_text: deque[tuple[float, str]] = deque()
+        self._echo_suppressed = 0
+        self._echo_activity_s: float | None = None
+        # Set when the agent's own speech triggers user VAD: the following
+        # transcript is its echo until a real user turn starts.
+        self._expect_echo = False
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
@@ -351,6 +383,48 @@ class LiveAgent:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
             pass
+
+    def _remember_agent_text(self, text: str) -> None:
+        if not text.strip():
+            return
+        now = self.s.clock.now()
+        # The final transcript repeats the whole turn after the deltas: don't
+        # store it twice, or a distinct user phrase would resemble it.
+        recent = [v for _, v in self._recent_agent_text]
+        if text.strip() in recent or any(text.strip() in v for v in recent[-2:]):
+            return
+        self._recent_agent_text.append((now, text))
+        while self._recent_agent_text and now - self._recent_agent_text[0][0] > ECHO_MEMORY_S:
+            self._recent_agent_text.popleft()
+
+    def _is_echo(self, at: float, text: str) -> bool:
+        if not self._recent_agent_text:
+            return False
+        self._recent_agent_text = deque(
+            (t, v) for t, v in self._recent_agent_text if at - t <= ECHO_MEMORY_S
+        )
+        if not self._recent_agent_text:
+            return False
+        recent = [v for _, v in self._recent_agent_text]
+        if _echo_overlap(text, recent):
+            return True
+        # The mic can hear the tail of the speaker after the transcript
+        # arrives: a short utterance right after agent speech is suspect,
+        # while a real correction with distinct words still gets through.
+        if at <= self.playing_until + ECHO_TAIL_S and len(_echo_words(text)) <= 6:
+            return True
+        # Real-time VAD can fire on the speaker tail before any transcript
+        # arrives: `_barge_in` clears `agent_text` and interrupts generation.
+        # If this starts inside the playback window and the model was speaking,
+        # treat it as echo rather than cancelling the action in flight.
+        if at <= self.playing_until + ECHO_TAIL_S and self.metrics.interrupts > 0:
+            return True
+        return False
+
+    def _suppress_echo(self, at: float) -> None:
+        self._echo_suppressed += 1
+        self.metrics.echo_suppressed += 1
+        self.trace.append({"t": round(at, 3), "echo_suppressed": True})
 
     # ------------------------------------------------------------------- pumps
     async def _audio(self) -> None:
@@ -449,6 +523,7 @@ class LiveAgent:
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
+        now = s.clock.now()
         if ev.kind == "tool_call":
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
@@ -486,30 +561,47 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
+            echo = self._expect_echo or self._is_echo(now, ev.text)
+            self._expect_echo = False
+            if echo:
+                self._suppress_echo(now)
+                self._echo_activity_s = now
+                if ev.final:
+                    self.user_text = ""
+                return
+            echo_hold = self._echo_activity_s is not None and now - self._echo_activity_s <= 1.0
+            self._echo_activity_s = None
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
+            if ev.final and self.duplex and not echo_hold and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
             self.agent_text += ev.text
+            self._remember_agent_text(ev.text)
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
-                now = s.clock.now()
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
                 await s.emit_media(3, ev.audio)
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
-                self.user_text = ""
-                if self.duplex:
-                    self.heard_stop = False
-                    await self._barge_in()
-            await s.emit("live.activity", who="user", active=ev.active)
+                # A short utterance while the agent's voice is still audible
+                # is its own echo, not the user talking over it. The transcript
+                # that follows is checked against what the agent just said.
+                echo_window = now <= self.playing_until + ECHO_TAIL_S and bool(self._recent_agent_text)
+                if not echo_window:
+                    self.user_text = ""
+                    if self.duplex:
+                        self.heard_stop = False
+                        await self._barge_in()
+                else:
+                    self._expect_echo = True
+                await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
             self.agent_text = ""
@@ -518,6 +610,7 @@ class LiveAgent:
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
             if self.agent_text.strip():
+                self._remember_agent_text(self.agent_text)
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
