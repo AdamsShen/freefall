@@ -6,7 +6,7 @@ import asyncio
 import json
 
 from freefall.providers.fake import FakeProvider
-from freefall.server.session import MAX_MEMORY_CHARS, MEMORY_END, MEMORY_START, insert_text, memory_hint
+from freefall.server.session import MAX_MEMORY_CHARS, MEMORY_END, MEMORY_START, insert_ok, insert_text, memory_hint
 
 from test_server import ack, client, send, until
 
@@ -94,6 +94,39 @@ def test_insert_types_through_the_gate_in_dry_run():
     # gate would ask (tests/test_gate_round3.py, F4).
     job, line = asyncio.run(run(focus=False))
     assert job == [line + " (ok, would ask user)"]
+
+
+def test_insert_success_covers_dry_run_and_confirmation_notes():
+    assert insert_ok(['type "hello" (ok)'])
+    assert insert_ok(['type "hello" (ok, simulated)'])
+    assert insert_ok(['type "hello" (ok, would ask user)'])
+    assert insert_ok(['type "hello" (ok, simulated, would ask user)'])
+    assert not insert_ok([])
+    assert not insert_ok(['type "hello" (error: denied)'])
+    assert not insert_ok(['type "hello" (blocked)'])
+
+
+def test_private_drive_insert_requires_the_bound_app_to_be_frontmost():
+    async def run():
+        async with client(
+            "drive",
+            drive_consent=True,
+            target_app="FallbackTarget",
+            capture="app",
+        ) as (ws, s):
+            await send(
+                ws,
+                "client.state",
+                held=[],
+                frontmost_app="Notepad.exe",
+                pointer=dict(x=1, y=1),
+            )
+            await send(ws, "answer.insert", text="hello")
+            error = await until(ws, "error", code="insert")
+            assert error["message"] == "Private mode inserts only into the shared app; switch to it first"
+            assert s.job is None
+
+    asyncio.run(run())
 
 
 def test_insert_dangerous_text_is_blocked_by_the_gate():

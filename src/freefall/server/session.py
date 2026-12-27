@@ -123,6 +123,18 @@ def insert_text(text):
     return " ".join(w for w in clean if w)
 
 
+def insert_ok(result):
+    """Whether a direct `type` command produced an ok status.
+
+    Dry-run and confirmation paths add notes such as `ok, simulated` or
+    `ok, would ask user`; those are still completed plans, not insert errors.
+    """
+    if not result:
+        return False
+    status = result[-1].rsplit(" (", 1)[-1]
+    return status == "ok)" or status.startswith("ok, ")
+
+
 def _fit(*lines: str) -> str:
     """The first line that fits the app's overlay (OVERLAY_CHARS)."""
     return next((line for line in lines if len(line) <= OVERLAY_CHARS), lines[-1][:OVERLAY_CHARS])
@@ -1662,7 +1674,7 @@ class Session:
                 await self.emit("error", code=acting_code(exc), message=str(exc))
                 return result
             finally:
-                if not (result and result[-1].endswith(" (ok)")):
+                if not insert_ok(result):
                     # Denied, blocked, refused (Guide mode), stopped or failed:
                     # the app replaces its "Inserting" note.
                     await self.emit("error", code="insert", message="Insert did not run")

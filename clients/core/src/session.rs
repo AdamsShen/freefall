@@ -45,6 +45,12 @@ pub struct ClientConfig {
     pub draw: bool,
     /// Declare `live` and `voice.out`.
     pub live: bool,
+    /// Let the brain include notes for the app currently in front or targeted.
+    pub app_notes: bool,
+    /// Ask before ordinary risky actions. Destructive confirmations still apply.
+    pub confirmations: bool,
+    /// How long the app waits before denying an unanswered confirmation.
+    pub confirm_countdown: f64,
 }
 
 impl ClientConfig {
@@ -60,6 +66,9 @@ impl ClientConfig {
             hide_password_managers: true,
             draw: false,
             live: false,
+            app_notes: true,
+            confirmations: true,
+            confirm_countdown: 3.0,
         }
     }
 }
@@ -221,6 +230,7 @@ pub struct Client<T: Transport> {
     refusals: Vec<InputRefusal>,
     /// A confirm the app has not answered. Only `ConfirmPolicy::Ask` holds one.
     pending_confirm: Option<ConfirmRequest>,
+    pending_confirm_deadline: Option<Instant>,
 }
 
 impl<T: Transport> Client<T> {
@@ -254,6 +264,7 @@ impl<T: Transport> Client<T> {
             results: Vec::new(),
             refusals: Vec::new(),
             pending_confirm: None,
+            pending_confirm_deadline: None,
             shows: Vec::new(),
             playback: PlaybackGate::default(),
         }
@@ -320,6 +331,8 @@ impl<T: Transport> Client<T> {
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
+            app_notes: Some(self.cfg.app_notes),
+            confirmations: Some(self.cfg.confirmations),
             owner_nonce: None,
             owner_proof: None,
         };
@@ -370,6 +383,22 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Ask the brain to type an answer into the focused field. The brain runs
+    /// it through the same safety gate, mode, consent and confirmation path as
+    /// other input commands. False means there is nothing safe to type.
+    pub fn insert_answer(&mut self, text: &str) -> Result<bool, String> {
+        let Some(text) = crate::answer::for_insert(text) else {
+            return Ok(false);
+        };
+        self.send(ev::ANSWER_INSERT, &json!({ "text": text }))?;
+        Ok(true)
+    }
+
+    /// Replace the planner's short local-memory context. An empty string clears it.
+    pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::MEMORY_SET, &json!({ "text": text }))
     }
 
     /// A saved-history dry-run replay. The explicit flag keeps the brain from
@@ -549,10 +578,27 @@ impl<T: Transport> Client<T> {
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
+        if self
+            .pending_confirm_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.deny_pending_confirmation("confirmation timed out")?;
+        }
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let timeout = self
+            .pending_confirm_deadline
+            .map_or(timeout, |deadline| timeout.min(left(deadline)));
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                if self
+                    .pending_confirm_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    self.deny_pending_confirmation("confirmation timed out")?;
+                }
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Binary(frame)) => {
                 if let Ok((MediaKind::VoiceOut, _, media_seq, pcm)) = media::decode(&frame) {
                     let _ = self.playback.push_current(media_seq, pcm);
@@ -594,6 +640,8 @@ impl<T: Transport> Client<T> {
                     self.log
                         .push(without_typed_text(&format!("confirm pending: {}", r.summary)));
                     self.pending_confirm = Some(r.clone());
+                    self.pending_confirm_deadline =
+                        Some(Instant::now() + Duration::from_secs_f64(self.effective_confirm_wait(r.countdown_s)));
                 } else {
                     let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                     // The summary is the line asked about: a typed value prints as its length.
@@ -654,6 +702,30 @@ impl<T: Transport> Client<T> {
         self.pending_confirm.as_ref()
     }
 
+    /// The shorter of the brain's requested wait and this client's limit.
+    pub fn effective_confirm_wait(&self, requested: f64) -> f64 {
+        let limit = if self.cfg.confirm_countdown.is_finite() && self.cfg.confirm_countdown > 0.0 {
+            self.cfg.confirm_countdown.clamp(1.0, 10.0)
+        } else {
+            10.0
+        };
+        let asked = if requested.is_finite() && requested > 0.0 {
+            requested
+        } else {
+            limit
+        };
+        asked.min(limit)
+    }
+
+    /// Apply a new answer cap to the active session without reopening it.
+    pub fn set_confirm_countdown(&mut self, seconds: f64) {
+        self.cfg.confirm_countdown = if seconds.is_finite() {
+            seconds.clamp(1.0, 10.0)
+        } else {
+            3.0
+        };
+    }
+
     /// Answer the held confirm. A different id, or none held, is an error and sends nothing.
     pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
         let Some(pending) = self.pending_confirm.as_ref() else {
@@ -663,6 +735,7 @@ impl<T: Transport> Client<T> {
             return Err("that confirmation is not the one waiting".into());
         }
         let pending = self.pending_confirm.take().expect("checked");
+        self.pending_confirm_deadline = None;
         let approved = approved && !self.stopped;
         self.log.push(without_typed_text(&format!(
             "confirm {:?}: {}",
@@ -673,6 +746,23 @@ impl<T: Transport> Client<T> {
             &ConfirmReply {
                 confirm_id: pending.confirm_id,
                 approved,
+            },
+        )
+    }
+
+    fn deny_pending_confirmation(&mut self, reason: &str) -> Result<(), String> {
+        let Some(pending) = self.pending_confirm.take() else {
+            self.pending_confirm_deadline = None;
+            return Ok(());
+        };
+        self.pending_confirm_deadline = None;
+        self.log
+            .push(without_typed_text(&format!("{reason}; denied: {}", pending.summary)));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: pending.confirm_id,
+                approved: false,
             },
         )
     }
@@ -1056,6 +1146,9 @@ impl<T: Transport> Client<T> {
         };
         self.send(ev::INPUT_NACK, &nack)?;
         self.send_results()?;
+        if d == Decision::KillAll {
+            self.deny_pending_confirmation("confirmation cancelled by stop")?;
+        }
         Ok(d)
     }
 

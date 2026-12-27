@@ -197,6 +197,12 @@ pub struct SessionCreate {
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Per-app notes are included only when this client enables them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_notes: Option<bool>,
+    /// Ask before ordinary risky actions. Destructive confirmations still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
     /// The owner proof of a client whose launcher started the brain: a
     /// fresh nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce).
     #[serde(default, skip_serializing_if = "Option::is_none")]

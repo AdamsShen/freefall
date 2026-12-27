@@ -673,6 +673,55 @@ fn session_create_carries_the_platform() {
     );
 }
 
+#[test]
+fn session_create_controls_app_notes_and_memory_can_be_replaced() {
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut config = ClientConfig::new("freefall-windows/0.1");
+    config.app_notes = false;
+    config.confirmations = false;
+    let mut client = Client::new(config, client_end, fakes::backends(None).0);
+    client.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert_eq!(create["app_notes"], json!(false));
+    assert_eq!(create["confirmations"], json!(false));
+
+    client.set_memory("Stated preferences: concise replies").unwrap();
+    assert_eq!(
+        brain.expect(ev::MEMORY_SET),
+        json!({"text": "Stated preferences: concise replies"})
+    );
+    client.set_memory("").unwrap();
+    assert_eq!(brain.expect(ev::MEMORY_SET), json!({"text": ""}));
+}
+
+#[test]
+fn an_unanswered_confirmation_is_denied_after_the_client_limit() {
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut config = ClientConfig::new("freefall-windows/0.1");
+    config.confirm = ConfirmPolicy::Ask;
+    config.confirm_countdown = 1.0;
+    let mut client = Client::new(config, client_end, fakes::backends(None).0);
+    client.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "confirm_1", "summary": "Send the message", "countdown_s": 10.0}),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    assert!(client.pending_confirm().is_some());
+    client.pump(Duration::from_millis(1400)).unwrap();
+    assert!(client.pending_confirm().is_none());
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "confirm_1", "approved": false})
+    );
+}
+
 fn drive_session() -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
     let (backends, handles) = fakes::backends(None);

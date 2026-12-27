@@ -92,6 +92,12 @@ pub struct HostOptions {
     pub allow_drive: bool,
     pub draw: bool,
     pub live: bool,
+    /// Let the brain include notes for the app currently in front or targeted.
+    pub app_notes: bool,
+    /// Ask before ordinary risky actions. Destructive confirmations still apply.
+    pub confirmations: bool,
+    /// Client-side cap before an unanswered confirmation is denied.
+    pub confirm_countdown: f64,
 }
 
 impl HostOptions {
@@ -109,6 +115,9 @@ impl HostOptions {
             allow_drive: false,
             draw: false,
             live: false,
+            app_notes: true,
+            confirmations: true,
+            confirm_countdown: 3.0,
         }
     }
 }
@@ -120,6 +129,7 @@ pub struct Host<T: Transport> {
     seen_log: usize,
     last_frame: Instant,
     task_open: bool,
+    live_active: bool,
     reported_stop: bool,
 }
 
@@ -152,6 +162,9 @@ impl<T: Transport> Host<T> {
         cfg.mode = options.mode;
         cfg.hide_password_managers = options.hide_password_managers;
         cfg.owner_token = options.owner_token.clone();
+        cfg.app_notes = options.app_notes;
+        cfg.confirmations = options.confirmations;
+        cfg.confirm_countdown = options.confirm_countdown.clamp(1.0, 10.0);
         cfg.confirm = if options.ask_confirm {
             ConfirmPolicy::Ask
         } else {
@@ -191,6 +204,7 @@ impl<T: Transport> Host<T> {
                 seen_log: 0,
                 last_frame: Instant::now(),
                 task_open: false,
+                live_active: false,
                 reported_stop: false,
             },
             events,
@@ -217,6 +231,28 @@ impl<T: Transport> Host<T> {
             return Err("history replay is only allowed on a Dry-run session".into());
         }
         self.submit_inner(text, true)
+    }
+
+    /// Ask the brain to type an answer into the focused field after the app
+    /// yields foreground. Mode, consent, focus, confirmations and privacy are
+    /// enforced by the brain and this client's normal command path.
+    pub fn insert_answer(&mut self, text: &str) -> Result<bool, String> {
+        if self.client.stopped() {
+            return Err("stopped: Esc pressed twice".into());
+        }
+        if self.task_open {
+            return Err("wait for the current task to finish before inserting".into());
+        }
+        if !self.client.capture_once()? {
+            return Ok(false);
+        }
+        self.client.insert_answer(text)
+    }
+
+    pub fn pending_confirm_id(&self) -> Option<&str> {
+        self.client
+            .pending_confirm()
+            .map(|confirmation| confirmation.confirm_id.as_str())
     }
 
     fn submit_inner(&mut self, text: &str, replay: bool) -> Result<Vec<HostEvent>, String> {
@@ -247,12 +283,13 @@ impl<T: Transport> Host<T> {
         if self.client.stopped() && !self.reported_stop {
             self.reported_stop = true;
             self.task_open = false;
+            self.live_active = false;
             events.push(HostEvent::Stopped);
         }
         if let Some(event) = self.client.pump(timeout)? {
             events.extend(self.from_brain(event));
         }
-        if self.task_open && self.last_frame.elapsed() >= Duration::from_secs(1) {
+        if (self.task_open || self.live_active) && self.last_frame.elapsed() >= Duration::from_secs(1) {
             self.client.capture_once()?;
             self.last_frame = Instant::now();
         }
@@ -262,6 +299,10 @@ impl<T: Transport> Host<T> {
 
     pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
         self.client.reply_confirm(confirm_id, approved)
+    }
+
+    pub fn set_confirm_countdown(&mut self, seconds: f64) {
+        self.client.set_confirm_countdown(seconds);
     }
 
     /// Capture the context frame for a push-to-talk utterance. No audio is sent.
@@ -284,19 +325,37 @@ impl<T: Transport> Host<T> {
     }
 
     pub fn live_start_with(&mut self, speak: bool, provider: Option<&str>) -> Result<(), String> {
-        self.client.live_start_with(speak, provider)
+        let started = self.client.live_start_with(speak, provider);
+        self.after_live_start(started)
     }
 
     pub fn live_start_at(&mut self, speak: bool, provider: Option<&str>, generation: u64) -> Result<(), String> {
-        self.client.live_start_at(speak, provider, generation)
+        let started = self.client.live_start_at(speak, provider, generation);
+        self.after_live_start(started)
     }
 
     pub fn live_stop(&mut self) -> Result<(), String> {
-        self.client.live_stop()
+        let stopped = self.client.live_stop();
+        self.live_active = false;
+        stopped
     }
 
     pub fn live_stop_at(&mut self, generation: u64) -> Result<(), String> {
-        self.client.live_stop_at(generation)
+        let stopped = self.client.live_stop_at(generation);
+        self.live_active = false;
+        stopped
+    }
+
+    fn after_live_start(&mut self, started: Result<(), String>) -> Result<(), String> {
+        started?;
+        self.live_active = true;
+        if let Err(error) = self.client.capture_once() {
+            let _ = self.client.live_stop();
+            self.live_active = false;
+            return Err(error);
+        }
+        self.last_frame = Instant::now();
+        Ok(())
     }
 
     pub fn draw_event(&mut self, kind: &str, ids: &[String], by: &str) -> Result<(), String> {
@@ -318,10 +377,16 @@ impl<T: Transport> Host<T> {
         self.client.on_user_event(esc(0.0))?;
         self.client.on_user_event(esc(0.2))?;
         self.task_open = false;
+        self.live_active = false;
         self.reported_stop = true;
         let mut events = vec![HostEvent::Stopped];
         events.extend(self.drain_local());
         Ok(events)
+    }
+
+    /// Replace the planner's short local-memory context for this session.
+    pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
+        self.client.set_memory(text)
     }
 
     fn from_brain(&mut self, event: BrainEvent) -> Vec<HostEvent> {
@@ -352,14 +417,17 @@ impl<T: Transport> Host<T> {
             BrainEvent::SafetyStarted(event) => vec![HostEvent::SafetyStarted(event)],
             BrainEvent::SafetyFinished(event) => vec![HostEvent::SafetyFinished(event)],
             BrainEvent::ClockReport(report) => vec![HostEvent::Clock(report)],
-            BrainEvent::LiveState(state) => vec![HostEvent::LiveState(state)],
+            BrainEvent::LiveState(state) => {
+                self.live_active = state.on;
+                vec![HostEvent::LiveState(state)]
+            }
             BrainEvent::LiveTranscript(transcript) => vec![HostEvent::LiveTranscript(transcript)],
             BrainEvent::LiveActivity(activity) => vec![HostEvent::LiveActivity(activity)],
             BrainEvent::ConfirmRequest(request) => vec![HostEvent::Confirm {
                 id: request.confirm_id,
                 cmd_id: request.cmd_id,
                 summary: request.summary,
-                countdown_s: request.countdown_s,
+                countdown_s: self.client.effective_confirm_wait(request.countdown_s),
             }],
             BrainEvent::Error(error) => vec![HostEvent::Error {
                 code: error.code,
@@ -478,6 +546,42 @@ mod tests {
         let (mut host, _) =
             Host::connect_with(options, transport, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
         assert!(host.submit_replay("show settings").unwrap_err().contains("Dry-run"));
+    }
+
+    #[test]
+    fn inserting_an_answer_captures_the_target_before_the_brain_types() {
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            let created = json!({"session": "s_insert", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_insert"), 0.0, 1, &created))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw_frame = false;
+            while Instant::now() < deadline {
+                match brain.recv(Duration::from_millis(200)) {
+                    Ok(Some(Incoming::Binary(_))) => saw_frame = true,
+                    Ok(Some(Incoming::Text(text))) if text.contains(ev::ANSWER_INSERT) => {
+                        return (saw_frame, text);
+                    }
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+            (saw_frame, String::new())
+        });
+
+        let options = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
+        let (mut host, _) =
+            Host::connect_with(options, transport, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
+        assert!(host.insert_answer("Meet at 3 pm.").unwrap());
+        let (saw_frame, request) = brain_side.join().unwrap();
+        assert!(saw_frame, "the target frame must precede the insert request");
+        assert!(request.contains(ev::ANSWER_INSERT), "{request}");
+        assert!(request.contains("Meet at 3 pm."), "{request}");
     }
 
     #[test]
@@ -609,5 +713,61 @@ mod tests {
             "{stopped:?}"
         );
         assert!(host.submit("again").unwrap_err().contains("stopped"));
+    }
+
+    #[test]
+    fn live_only_session_captures_screen_frames_and_stops_capturing() {
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            let created = json!({"session": "s_live", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_live"), 0.0, 1, &created))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut live_started = false;
+            let mut live_stopped = false;
+            let mut frames = 0;
+            let mut frames_after_stop = 0;
+            while Instant::now() < deadline && !live_stopped {
+                match brain.recv(Duration::from_millis(100)) {
+                    Ok(Some(Incoming::Text(text))) if text.contains(ev::LIVE_START) => live_started = true,
+                    Ok(Some(Incoming::Text(text))) if text.contains(ev::LIVE_STOP) => live_stopped = true,
+                    Ok(Some(Incoming::Binary(_))) if live_started && !live_stopped => frames += 1,
+                    _ => {}
+                }
+            }
+            let quiet_until = Instant::now() + Duration::from_millis(1_200);
+            while Instant::now() < quiet_until {
+                if let Ok(Some(Incoming::Binary(_))) = brain.recv(Duration::from_millis(100)) {
+                    frames_after_stop += 1;
+                }
+            }
+            (live_started, live_stopped, frames, frames_after_stop)
+        });
+
+        let (backends, handles) = fakes::backends(None);
+        let mut options = HostOptions::new("test", "ws://127.0.0.1:9/v1/session");
+        options.live = true;
+        let (mut host, _) = Host::connect_with(options, transport, backends, Box::new(Vec::new)).unwrap();
+
+        host.live_start_at(true, Some("fake:live"), 42).unwrap();
+        assert_eq!(*handles.grabs.borrow(), 1, "Live must send a screen frame immediately");
+
+        std::thread::sleep(Duration::from_millis(1_100));
+        host.poll(Duration::from_millis(20)).unwrap();
+        assert_eq!(*handles.grabs.borrow(), 2, "Live must keep refreshing the screen");
+
+        host.live_stop_at(43).unwrap();
+        std::thread::sleep(Duration::from_millis(1_100));
+        host.poll(Duration::from_millis(20)).unwrap();
+        assert_eq!(*handles.grabs.borrow(), 2, "stopped Live must not keep capturing");
+
+        let (started, stopped, frames, frames_after_stop) = brain_side.join().unwrap();
+        assert!(started && stopped, "Live start/stop did not reach the brain");
+        assert!(frames >= 2, "the brain received only {frames} screen frames");
+        assert_eq!(frames_after_stop, 0, "frames continued after Live stopped");
     }
 }
