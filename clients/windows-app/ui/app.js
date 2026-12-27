@@ -103,6 +103,11 @@ const buttons = {
   safetyCountdown: byId("safety-countdown"),
   safetySave: byId("safety-save"),
   safetyPointerTolerance: byId("safety-pointer-tolerance"),
+  chatGptRow: byId("planning-chatgpt-row"),
+  chatGptState: byId("planning-chatgpt-state"),
+  chatGptCheck: byId("planning-chatgpt-check"),
+  chatGptLogin: byId("planning-chatgpt-login"),
+  chatGptCancel: byId("planning-chatgpt-cancel"),
   capabilityRecheck: byId("capability-recheck"),
   memoryEnabled: byId("memory-enabled"),
   memoryClear: byId("memory-clear"),
@@ -261,6 +266,8 @@ let safetyDraft = { confirmRisky: true, countdownS: 3 };
 let safetyNotice = null;
 let pointerTolerance = "standard";
 let pointerToleranceLoaded = false;
+let chatGptStatus = null;
+let chatGptNotice = null;
 let contentSettingsLoaded = false;
 let contentSettings = { memoryEnabled: true, appNotesEnabled: true };
 let memoryState = {
@@ -1469,6 +1476,7 @@ function renderPlanningModel(syncDraft = false) {
 
   const result = byId("planning-model-result");
   result.className = "result";
+  renderChatGptPlan();
   result.hidden = !planningModelNotice;
   if (planningModelNotice) {
     result.textContent = i18n.t(planningModelNotice.key, planningModelNotice.values);
@@ -2291,6 +2299,76 @@ async function savePointerTolerance() {
     finishBusy();
     renderSafetySettings();
   }
+}
+
+function renderChatGptPlan() {
+  const row = buttons.chatGptRow;
+  if (!row) return;
+  row.hidden = planningDraft.provider !== "chatgpt";
+  if (row.hidden) return;
+  const status = chatGptStatus;
+  const label = buttons.chatGptState;
+  if (!status) {
+    label.textContent = i18n.t("common.checking");
+  } else if (status.usable) {
+    label.textContent = i18n.t("planningModel.chatgpt.signedIn");
+  } else if (status.signIn === "missing") {
+    label.textContent = i18n.t("planningModel.chatgpt.cliMissing");
+  } else if (status.signIn === "signed_out") {
+    label.textContent = i18n.t("planningModel.chatgpt.signedOut");
+  } else {
+    label.textContent = i18n.t("planningModel.chatgpt.unknown");
+  }
+  buttons.chatGptCheck.disabled = busy;
+  buttons.chatGptLogin.disabled = busy || !status || status.usable;
+  buttons.chatGptCancel.disabled = busy || !status || status.progress !== "waiting";
+  renderContentNotice(byId("planning-chatgpt-result"), chatGptNotice);
+}
+
+async function refreshChatGptStatus() {
+  if (planningDraft.provider !== "chatgpt") {
+    renderChatGptPlan();
+    return;
+  }
+  try {
+    chatGptStatus = await invoke("chatgpt_status");
+  } catch (error) {
+    chatGptStatus = null;
+    chatGptNotice = {
+      tone: "bad",
+      key: "planningModel.chatgpt.failed",
+      values: { error: String(error) },
+    };
+  }
+  renderChatGptPlan();
+}
+
+async function startChatGptSignIn() {
+  busy = true;
+  chatGptNotice = null;
+  renderChatGptPlan();
+  try {
+    chatGptStatus = await invoke("chatgpt_login");
+    chatGptNotice = { tone: "ok", key: "planningModel.chatgpt.loginStarted" };
+  } catch (error) {
+    chatGptNotice = {
+      tone: "bad",
+      key: "planningModel.chatgpt.failed",
+      values: { error: String(error) },
+    };
+  } finally {
+    finishBusy();
+    renderChatGptPlan();
+  }
+}
+
+async function cancelChatGptSignIn() {
+  try {
+    await invoke("chatgpt_cancel");
+  } catch {
+    /* The sign-in may already be gone; nothing to undo. */
+  }
+  await refreshChatGptStatus();
 }
 
 async function refreshSafetySettings() {
@@ -3363,6 +3441,9 @@ buttons.brainRestart.addEventListener("click", restartLocalBrain);
 buttons.startupRegistrationEnabled.addEventListener("change", saveStartupRegistration);
 buttons.safetySave.addEventListener("click", saveSafetySettings);
 buttons.safetyPointerTolerance?.addEventListener("change", savePointerTolerance);
+buttons.chatGptCheck?.addEventListener("click", refreshChatGptStatus);
+buttons.chatGptLogin?.addEventListener("click", startChatGptSignIn);
+buttons.chatGptCancel?.addEventListener("click", cancelChatGptSignIn);
 buttons.memoryEnabled.addEventListener("change", saveContentSettings);
 buttons.appNotesEnabled.addEventListener("change", saveContentSettings);
 buttons.memoryClear.addEventListener("click", clearMemory);
@@ -4370,6 +4451,7 @@ buttons.planningProviderSelect.addEventListener("change", () => {
   planningModelNotice = null;
   renderPlanningModel();
   void refreshPlanningReadiness();
+  void refreshChatGptStatus();
 });
 buttons.planningModelName.addEventListener("input", () => {
   planningDraft.model = buttons.planningModelName.value;
@@ -4607,6 +4689,7 @@ async function start() {
   await refreshPlanningModelSettings(true);
   await refreshPlanningReadiness();
   await refreshPointerTolerance();
+  await refreshChatGptStatus();
   await refreshLiveProviderSettings();
   await refreshSttSettings();
   await invoke("poc_report", {

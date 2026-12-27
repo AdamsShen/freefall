@@ -19,18 +19,20 @@ pub enum ModelProvider {
     Anthropic,
     Gemini,
     DeepSeek,
+    ChatGpt,
     Local,
     Magpie,
     Demo,
 }
 
 impl ModelProvider {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::OpenRouter,
         Self::OpenAi,
         Self::Anthropic,
         Self::Gemini,
         Self::DeepSeek,
+        Self::ChatGpt,
         Self::Local,
         Self::Demo,
     ];
@@ -43,6 +45,7 @@ impl ModelProvider {
             "anthropic" => Ok(Self::Anthropic),
             "gemini" => Ok(Self::Gemini),
             "deepseek" => Ok(Self::DeepSeek),
+            "chatgpt" | "codex" | "chat_gpt" => Ok(Self::ChatGpt),
             "local" | "ollama" => Ok(Self::Local),
             "magpie" => Ok(Self::Magpie),
             "demo" | "fake" | "fake_demo" => Ok(Self::Demo),
@@ -57,6 +60,7 @@ impl ModelProvider {
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::DeepSeek => "deepseek",
+            Self::ChatGpt => "chatgpt",
             Self::Local => "local",
             Self::Magpie => "magpie",
             Self::Demo => "demo",
@@ -79,6 +83,7 @@ impl ModelProvider {
             Self::Anthropic => "claude-haiku-5-5",
             Self::Gemini => "gemini-3.1-flash-lite",
             Self::DeepSeek => "deepseek-flash",
+            Self::ChatGpt => "default",
             Self::Local => "qwen3-vl:4b-instruct",
             Self::Magpie => "",
             Self::Demo => "demo",
@@ -92,7 +97,7 @@ impl ModelProvider {
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
             Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
-            Self::Local | Self::Magpie | Self::Demo => None,
+            Self::ChatGpt | Self::Local | Self::Magpie | Self::Demo => None,
         }
     }
 }

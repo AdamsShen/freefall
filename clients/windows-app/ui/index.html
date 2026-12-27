@@ -625,6 +625,7 @@
               <option value="anthropic" data-i18n="planningModel.provider.anthropic">Anthropic</option>
               <option value="gemini" data-i18n="planningModel.provider.gemini">Gemini</option>
               <option value="deepseek" data-i18n="planningModel.provider.deepseek">DeepSeek</option>
+              <option value="chatgpt" data-i18n="planningModel.provider.chatgpt">ChatGPT 计划</option>
               <option value="local" data-i18n="planningModel.provider.local">本机 Ollama</option>
               <option value="magpie" hidden data-i18n="planningModel.provider.magpie">Magpie（本机网关）</option>
               <option value="demo" data-i18n="planningModel.provider.demo">离线 Demo</option>
@@ -648,6 +649,21 @@
           <div class="actions">
             <button id="planning-readiness-action" hidden></button>
           </div>
+        </div>
+
+
+        <div class="live-key-row" id="planning-chatgpt-row" hidden>
+          <div class="live-key-heading">
+            <strong data-i18n="planningModel.provider.chatgpt">ChatGPT 计划</strong>
+            <span id="planning-chatgpt-state" class="phase" data-i18n="common.checking">检查中</span>
+          </div>
+          <p class="copy" data-i18n="planningModel.chatgpt.body">使用你自己电脑上的 Codex CLI 登录 ChatGPT 计划，Freefall 不读取也不保存任何令牌。</p>
+          <div class="actions">
+            <button id="planning-chatgpt-check" data-i18n="planningModel.chatgpt.check">检查登录状态</button>
+            <button id="planning-chatgpt-login" data-i18n="planningModel.chatgpt.login">使用 ChatGPT 登录</button>
+            <button id="planning-chatgpt-cancel" data-i18n="planningModel.chatgpt.cancelLogin">取消登录</button>
+          </div>
+          <p id="planning-chatgpt-result" class="result" aria-live="polite" hidden></p>
         </div>
 
         <div class="live-key-list">

@@ -133,6 +133,7 @@ struct AppState {
     shortcuts: Arc<shortcuts::ShortcutStore>,
     onboarding: Arc<onboarding::OnboardingStore>,
     pointer_tolerance: Arc<pointer_tolerance::PointerToleranceStore>,
+    chatgpt_sign_in: Arc<chatgpt_plan::ChatGptSignIn>,
     last_connection: Arc<Mutex<Option<ConnectionSettings>>>,
     orb_position: compact_orb::PositionStore,
 }
@@ -326,6 +327,11 @@ fn brain_runtime_environment(state: &AppState) -> Vec<(String, String)> {
             values.insert(name, value);
         }
         values.insert(BRAIN_PROVIDER_ENV.into(), choice.spec());
+        if choice.provider == ModelProvider::ChatGpt {
+            if let Some(codex) = parity_integration::find_codex() {
+                values.insert("FREEFALL_CODEX_BIN".into(), codex.to_string_lossy().into_owned());
+            }
+        }
     }
     let supplied = values
         .keys()
@@ -470,6 +476,7 @@ fn current_disclosure_recipients(state: &AppState, include_live: bool) -> Result
         ModelProvider::Anthropic => recipients.push("planner:anthropic".into()),
         ModelProvider::Gemini => recipients.push("planner:google".into()),
         ModelProvider::DeepSeek => recipients.push("planner:deepseek".into()),
+        ModelProvider::ChatGpt => recipients.push("planner:openai".into()),
         ModelProvider::Local => recipients.push("planner:local".into()),
         ModelProvider::Magpie => recipients.push("planner:magpie".into()),
         ModelProvider::Demo => recipients.push("planner:demo".into()),
@@ -1274,6 +1281,7 @@ fn model_settings_status(state: &AppState) -> ModelSettingsStatus {
                 ModelProvider::Anthropic => keys.anthropic,
                 ModelProvider::Gemini => keys.gemini,
                 ModelProvider::DeepSeek => keys.deepseek,
+                ModelProvider::ChatGpt => true,
                 ModelProvider::Local => keys.local,
                 ModelProvider::Magpie => true,
                 ModelProvider::Demo => true,
@@ -1302,12 +1310,21 @@ async fn model_readiness_check(provider: String, model: String) -> Result<ModelA
     }
     tauri::async_runtime::spawn_blocking(move || {
         let ollama = (provider == ModelProvider::Local).then(model_readiness::discover_ollama);
+        let chatgpt_probe = if provider == ModelProvider::ChatGpt {
+            match parity_integration::find_codex() {
+                None => ChatGptPlanProbe::CliMissing,
+                Some(path) if chatgpt_plan::probe_status(&path, true).usable => ChatGptPlanProbe::Supported,
+                Some(_) => ChatGptPlanProbe::SignedOut,
+            }
+        } else {
+            ChatGptPlanProbe::NotChecked
+        };
         let readiness = model_readiness::assess_model_readiness(
             provider.as_str(),
             &model,
             model_credentials::has(provider),
             ollama.as_ref(),
-            ChatGptPlanProbe::NotChecked,
+            chatgpt_probe,
         );
         ModelAvailabilityReport { readiness, ollama }
     })
@@ -2834,6 +2851,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             parity_integration::pointer_tolerance_get,
             parity_integration::pointer_tolerance_set,
+            parity_integration::chatgpt_status,
+            parity_integration::chatgpt_login,
+            parity_integration::chatgpt_cancel,
             get_snapshot,
             privacy_capture_policy,
             shortcut_settings_get,
@@ -2993,6 +3013,7 @@ fn main() {
                 pointer_tolerance: Arc::new(pointer_tolerance::PointerToleranceStore::load(
                     pointer_tolerance::PointerToleranceStore::default_path(),
                 )),
+                chatgpt_sign_in: Arc::new(chatgpt_plan::ChatGptSignIn::new()),
                 last_connection: Arc::new(Mutex::new(None)),
                 orb_position: compact_orb::PositionStore::new(compact_orb::PositionStore::default_path()),
             };
@@ -3157,6 +3178,7 @@ fn main() {
             compact_orb::save_on_exit(app, &state);
             let _ = exit_session.shutdown();
             state.brain.stop();
+            state.chatgpt_sign_in.cancel_all();
             let _ = exit_controller.shutdown();
         }
     });
