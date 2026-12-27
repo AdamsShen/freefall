@@ -10,7 +10,7 @@ import pytest
 
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
-from freefall.live.agent import ACT_LINE_LIMIT, TOOLS, LiveAgent
+from freefall.live.agent import ACT_LINE_LIMIT, LIVE_PROMPT, TOOLS, LiveAgent
 from freefall.live.base import LiveEvent
 from freefall.live.fake import FakeLiveBackend
 
@@ -36,6 +36,13 @@ def test_the_limit_is_twelve_and_the_model_is_told():
     assert ACT_LINE_LIMIT == 12
     act = next(t for t in TOOLS if t.name == "act")
     assert f"at most {ACT_LINE_LIMIT}" in act.parameters["properties"]["lines"]["description"]
+
+
+def test_live_agent_is_told_to_open_apps_with_the_act_tool():
+    act = next(t for t in TOOLS if t.name == "act")
+    assert 'open "App or folder"' in LIVE_PROMPT
+    assert "call `act` with `open" in LIVE_PROMPT
+    assert 'open "app, folder, or URL"' in act.description
 
 
 @pytest.mark.parametrize("multiline", [False, True])

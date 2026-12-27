@@ -38,10 +38,13 @@ LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Reply in one short, complete sentence; never stop mid-word or mid-phrase, and never read out coordinates.
 
+When the user asks to open or switch to an app or folder, or to open a link, call `act` with `open "<name>"` in the same turn. Do not only describe what you are about to do. After an action, use `check` to confirm the result when the screen should have changed.
+
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    open "App or folder"    open "https://example.com"
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -96,7 +99,7 @@ def _echo_overlap(text: str, recent: list[str]) -> bool:
 TOOLS = [
     ToolSpec(
         "act",
-        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
+        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait, open "app, folder, or URL"). Use @"description" or a find ref instead of coordinates. To launch an app or open a link, call this tool with open; never only say that you will do it.',
         {
             "type": "object",
             "properties": {
