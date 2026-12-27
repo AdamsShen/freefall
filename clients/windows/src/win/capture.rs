@@ -341,6 +341,38 @@ impl WinCapture {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureAvailability {
+    Ready { displays: usize },
+    NoDesktopSession,
+    Unsupported,
+    CheckFailed,
+    NoDisplay,
+}
+
+/// A side-effect-free readiness probe for Windows.Graphics.Capture. It does
+/// not create a capture stream or read pixels; it checks the same session,
+/// platform support, and monitor requirements used by [`WinCapture::new`].
+pub fn availability() -> CaptureAvailability {
+    let mut session = 0u32;
+    // SAFETY: a plain out-parameter call on this process's own id.
+    let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
+        .ok()
+        .map(|_| session);
+    if session == Some(0) {
+        return CaptureAvailability::NoDesktopSession;
+    }
+    match capture_supported() {
+        Err(_) => return CaptureAvailability::CheckFailed,
+        Ok(false) => return CaptureAvailability::Unsupported,
+        Ok(true) => {}
+    }
+    match monitors().len() {
+        0 => CaptureAvailability::NoDisplay,
+        displays => CaptureAvailability::Ready { displays },
+    }
+}
+
 /// `IsSupported` crashed on this machine when a later thread asked again
 /// after the thread that first asked had exited. Ask once per process.
 fn capture_supported() -> Result<bool, String> {

@@ -10,6 +10,7 @@
 |---|---|---|
 | 版本与运行时 | 应用版本、WebView2 版本 | `0.1.0`、`159.0.4402.78` |
 | 组件状态 | 固定状态名和 Boolean 迁移 | `startup_hidden`、`consent_approved` |
+| 插入状态 | 仅固定生命周期名称和固定结果标签，不含答案文本、确认摘要、键入值或命令正文 | `answer_insert_confirmation_shown`、`returned_to_confirm` |
 | 音频设备 | 端点类型、采样率、声道和重试类别 | `capture=48000 Hz 2 ch; render=48000 Hz 2 ch` |
 | 音频生命周期 | 固定启动/停止状态、设备错误类别和接收端错误码 | `audio_started: wasapi-shared`、`audio_stopped: capture-and-render-released` |
 | 队列与资源 | 峰值、丢弃数和有界队列状态 | `dropped=fifo-overflow`（不得带 PCM） |
@@ -36,8 +37,12 @@
   `HostError`/已知失败类别，不包含 PCM、转写、键入文本或指针坐标。
 - `audio_started`、`audio_start_failed` 与 `audio_stopped` 只记录固定模式名、
   底层音频初始化错误或固定释放结果；不记录设备友好名称、PCM 或转写。
-- `main.rs` 记录启动、托盘、窗口、功能和发布门禁的固定标签。WebView 自检的
-  detail 是代码内固定字符串。
+- `main.rs` 记录启动、托盘、窗口、功能和发布门禁的固定标签；安全停止只记录
+  固定原因（`esc_esc` 或 `keyboard_monitor_lost`），快捷键只记录固定角色和
+  `down`/`up` 状态。回答插入只记录固定生命周期和固定结果标签，例如
+  `answer_insert_confirmation_shown`、`answer_insert_result_shown`、
+  `answer_insert_failed` 与 `answer_insert_confirm_failed`，不记录回答正文、
+  确认摘要或键入值。WebView 自检的 detail 是代码内固定字符串。
 - `EventLog::write` 在写入前移除换行，防止 detail 伪造另一条日志记录。
 - `history.rs` 在序列化前清空键入原文；任务标题是历史功能的明确允许字段，
   不是诊断字段。
@@ -63,3 +68,24 @@ cargo test diagnostics_and_history_never_persist
 
 该测试覆盖 Windows controller 的真实落盘路径；它不能替代代码审查，因此每次
 新增诊断字段时必须同时更新本表和哨兵测试。
+
+## 可复制诊断报告
+
+设置页的“复制诊断报告”只读取同一份本地日志，但不会原样复制日志：
+
+- 固定事实仅包含应用、Windows、WebView2、会话模式、捕获范围、连接状态、
+  所选 Provider/模型名、密钥“已保存/缺失”状态、功能开关、能力是否就绪和
+  历史记录数量。
+- 最近事件按**精确事件名白名单**保留，最多 60 条、每条最长 260 字符；原始
+  detail 一律不进入复制结果。这样即使某个错误文本意外带入任务内容或凭据
+  形状，也不会从诊断导出旁路泄漏。
+- 文件只接受 512 KiB 以内的现有日志；剪贴板写入失败不会声称成功。
+- 自动测试向白名单事件的 detail 注入哨兵，确认该哨兵、未列入白名单的任务
+  更新事件、密钥形状和用户目录路径均不出现在报告中；同时验证 60 条上限。
+
+检查命令：
+
+```powershell
+cd clients\windows-app
+cargo test diagnostic_report
+```
