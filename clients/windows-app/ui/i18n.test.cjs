@@ -36,6 +36,12 @@ test("required settings and feature areas are covered", () => {
     "settings.language.zhCN",
     "settings.language.enUS",
     "settings.language.current",
+    "about.copy",
+    "about.privacy",
+    "privacy.scope.single",
+    "privacy.passwords.enforced",
+    "startupRegistration.enabled",
+    "startupRegistration.repair",
     "common.expand",
     "common.collapse",
     "nav.home.aria",
@@ -50,6 +56,18 @@ test("required settings and feature areas are covered", () => {
     "liveSetup.provider.gemini",
     "liveSetup.provider.openai",
     "liveSetup.provider.qwen",
+    "planningModel.provider.openrouter",
+    "planningModel.provider.openai",
+    "planningModel.provider.anthropic",
+    "planningModel.provider.gemini",
+    "planningModel.provider.deepseek",
+    "planningModel.provider.local",
+    "planningModel.provider.demo",
+    "planningModel.key.label",
+    "planningModel.help",
+    "planningModel.readiness.status.ready",
+    "planningModel.readiness.status.localNoVisionModel",
+    "planningModel.readiness.action.selectVisionModel",
     "overlay.saved.deleted",
     "overlay.teaching.current",
     "history.copyFailed",
@@ -101,6 +119,65 @@ test("the HTML loads i18n first and every bound static key exists", () => {
     assert.ok(catalog.languages["zh-CN"][key], `missing Chinese HTML key ${key}`);
     assert.ok(catalog.languages["en-US"][key], `missing English HTML key ${key}`);
   }
+});
+
+test("planning model keys are password fields and only the selected model is handed to the brain", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const runtime = fs.readFileSync(path.join(__dirname, "..", "src", "runtime.rs"), "utf8");
+  for (const provider of ["openrouter", "openai", "anthropic", "gemini", "deepseek"]) {
+    const input =
+      html.match(new RegExp(`<input\\b[^>]*\\bid="planning-key-${provider}"[^>]*>`, "s"))?.[0] ?? "";
+    assert.ok(input, `missing planning password field for ${provider}`);
+    assert.match(input, /\btype="password"/);
+    assert.match(input, /\bautocomplete="off"/);
+    assert.doesNotMatch(input, /\bvalue\s*=/i, "planning key fields must never be pre-filled");
+    assert.match(html, new RegExp(`id="planning-key-save-${provider}"`));
+    assert.match(html, new RegExp(`id="planning-key-clear-${provider}"`));
+  }
+  assert.match(app, /invoke\("save_model_settings",\s*\{\s*provider,\s*model\s*\}\)/);
+  assert.match(app, /invoke\("save_model_key",\s*\{\s*provider,\s*apiKey\s*\}\)/);
+  assert.match(app, /invoke\("clear_model_key",\s*\{\s*provider\s*\}\)/);
+  assert.match(app, /planningModelStatus = await invoke\("save_model_key"[\s\S]{0,120}view\.input\.value = ""/);
+  assert.match(rust, /state\.model_settings\.selected\(\)[\s\S]{0,180}model_credentials::runtime_environment\(choice\.provider\)/);
+});
+
+test("planner readiness uses loopback discovery and exposes a direct recovery action without secrets", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  assert.match(html, /<option value="demo"[^>]*data-i18n="planningModel\.provider\.demo"/);
+  assert.match(html, /id="planning-readiness-check"/);
+  assert.match(html, /id="planning-readiness-action"/);
+  assert.match(html, /id="planning-ollama-model-list"/);
+  assert.match(app, /invoke\("model_readiness_check",\s*\{\s*provider,\s*model\s*\}\)/);
+  assert.doesNotMatch(app, /model_readiness_check[\s\S]{0,120}apiKey/);
+  assert.match(app, /action === "configure_key"[\s\S]{0,120}\.input\.focus\(\)/);
+  assert.match(app, /action === "select_vision_model"[\s\S]{0,180}savePlanningModel\(\)/);
+  assert.match(app, /provider === "demo"\s*\?\s*"demo"\s*:\s*planningDraft\.model/);
+  assert.match(rust, /async fn model_readiness_check/);
+  assert.match(rust, /spawn_blocking[\s\S]{0,220}discover_ollama/);
+  assert.match(rust, /effective_planner_mode\(planner,\s*&settings\.mode\)/);
+  assert.match(rust, /Demo is offline and cannot start Live/);
+  assert.match(rust, /model_readiness_check,\s*\n\s*register|model_readiness_check,[\s\S]{0,180}save_model_settings/);
+});
+
+test("a pasted planner key is checked before save and a refusal does not replace the stored key", () => {
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const catalog = fs.readFileSync(path.join(__dirname, "i18n-catalog.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  assert.match(
+    app,
+    /invoke\("verify_model_key",\s*\{\s*provider,\s*apiKey\s*\}\)[\s\S]{0,260}verdict === "refused"[\s\S]{0,260}return;[\s\S]{0,260}invoke\("save_model_key"/,
+  );
+  assert.match(app, /planningModel\.key\.limited/);
+  assert.match(app, /planningModel\.key\.unverified/);
+  assert.match(catalog, /"planningModel\.key\.refused"/);
+  assert.match(rust, /async fn verify_model_key/);
+  assert.match(rust, /key_verification::verify\(provider,\s*&api_key\)/);
+  assert.match(rust, /verify_model_key,[\s\S]{0,180}clear_model_key/);
+  assert.doesNotMatch(rust, /log\([^\n]*api_key/);
 });
 
 test("Live provider controls expose three empty password fields and keys stay out of browser storage and rendered text", () => {
@@ -199,9 +276,336 @@ test("Live has one overlay switch on Home and mode changes reconnect without rep
 
   assert.match(app, /buttons\.sessionMode\.addEventListener\("change",\s*\(\)\s*=>\s*changeSessionMode\(\)\)/);
   assert.match(app, /if \(liveDesired\) byId\("live-details"\)\.open = true/);
+  assert.match(app, /paneMeta\[savedPane\] \? savedPane : "home"/);
   assert.match(app, /async function changeSessionMode\(\)[\s\S]*?connectFromControls\(\)/);
+  assert.match(
+    app,
+    /requestedMode === "drive" && !snapshot\.driveConsented[\s\S]*?render\(snapshot\);[\s\S]*?return;/,
+    "Drive must expose its separate authorization card before reconnecting",
+  );
+  assert.match(
+    app,
+    /driveApprove\.addEventListener\("click", async \(\) =>[\s\S]*?approve_drive_consent[\s\S]*?changeSessionMode\(\)/,
+    "approving Drive control must continue the requested mode change",
+  );
   assert.match(app, /async function setLiveEnabled\(enabled\)[\s\S]*?if \(enabled\)[\s\S]*?connectFromControls\(\)[\s\S]*?invoke\("live_start"\)/);
   assert.doesNotMatch(app, /buttons\.liveStart/);
+});
+
+test("Home exposes a visible stop control, transient answer actions, and recent tasks", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const runtime = fs.readFileSync(path.join(__dirname, "..", "src", "runtime.rs"), "utf8");
+  for (const id of [
+    "current-work-card",
+    "home-stop",
+    "current-answer-card",
+    "answer-dismiss",
+    "answer-copy",
+    "answer-insert",
+    "answer-insert-app",
+    "session-recovery",
+    "session-recovery-system",
+    "session-recovery-reconnect",
+    "recent-card",
+    "recent-see-all",
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `missing Home control ${id}`);
+  }
+  assert.match(app, /invoke\("stop_task"\)/);
+  assert.match(app, /invoke\("dismiss_current_answer"\)/);
+  assert.match(app, /navigator\.clipboard\.writeText\(answer\)/);
+  assert.match(app, /input\.value = answer/);
+  assert.match(app, /invoke\("insert_current_answer"\)/);
+  assert.match(app, /next\.answerInsert === "inserting"/);
+  assert.match(app, /sessionRecovery\.hidden = !\(next\.consented && !next\.connected && Boolean\(next\.sessionError\)\)/);
+  assert.match(app, /sessionRecoverySystem\.addEventListener\("click",[\s\S]*?activatePane\("system"\)[\s\S]*?capability-readiness-card[\s\S]*?scrollIntoView/);
+  assert.match(app, /sessionRecoveryReconnect\.addEventListener\("click",[\s\S]*?buttons\.sessionConnect\.click\(\)/);
+  assert.match(
+    app,
+    /renderedConfirmId !== confirmation\.id[\s\S]{0,120}confirmCard\.scrollIntoView\(\{ block: "center" \}\)/,
+    "a new safety confirmation must be scrolled into view before the user can approve it",
+  );
+  assert.match(app, /activatePane\("history"\)/);
+  assert.match(
+    runtime,
+    /RuntimeCommand::SpeechSay \{ text, reply \}[\s\S]{0,400}current_answer[\s\S]{0,300}runtime\.speech_say\(&text\)/,
+  );
+  assert.match(
+    rust,
+    /fn stop_active_work[\s\S]{0,260}live_stop\(\)[\s\S]{0,160}cancel_work\(\)[\s\S]{0,100}session\.stop\(\)/,
+  );
+  assert.match(rust, /fn stop_task[\s\S]{0,180}stop_active_work\(&state\.controller, &state\.session\)/);
+  assert.match(
+    rust,
+    /fn insert_current_answer[\s\S]{0,1800}answer_insert_state\(runtime::AnswerInsertUi::Inserting\)[\s\S]{0,500}window\.hide\(\)[\s\S]{0,800}session\.insert_answer\(text\)/,
+  );
+});
+
+test("shortcut settings expose persistent talk, stop, and open bindings with a fixed Esc Esc stop", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const runtime = fs.readFileSync(path.join(__dirname, "..", "src", "runtime.rs"), "utf8");
+  for (const id of [
+    "shortcut-talk",
+    "shortcut-stop",
+    "shortcut-open",
+    "shortcut-save",
+    "shortcut-reset",
+    "shortcut-result",
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `missing shortcut control ${id}`);
+  }
+  assert.match(app, /invoke\("shortcut_settings_get"\)/);
+  assert.match(app, /invoke\("save_shortcut_settings",\s*\{\s*settings\s*\}\)/);
+  assert.match(app, /next\.commandBoxRequests > handledCommandBoxRequest/);
+  assert.match(app, /input\.focus\(\)/);
+  assert.match(rust, /check_registration\(&settings, &previous\)/);
+  assert.match(rust, /controller\.open_command_box\(\)/);
+  assert.match(runtime, /HostEvent::Stopped[\s\S]{0,220}stop_speech\(\)/);
+});
+
+test("recipient disclosure is visible and changes invalidate the previous approval", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  assert.match(html, /id="disclosure-recipients"/);
+  assert.match(html, /id="disclosure-status"/);
+  assert.match(app, /next\.disclosureRecipients/);
+  assert.match(app, /home\.consent\.recipientsChanged/);
+  assert.match(rust, /fn current_disclosure_recipients/);
+  assert.match(rust, /fn refresh_data_disclosure/);
+  assert.match(rust, /consent_store::covers\(&accepted, &recipients\)/);
+  assert.match(rust, /fn live_start[\s\S]{0,900}refresh_data_disclosure\(&state, true\)/);
+});
+
+test("first-run onboarding preserves progress and gates approval and local capabilities", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  for (const id of [
+    "onboarding",
+    "onboarding-consent-allow",
+    "onboarding-consent-deny",
+    "onboarding-recheck",
+    "onboarding-next",
+    "onboarding-finish",
+    "onboarding-run",
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `missing onboarding control ${id}`);
+  }
+  for (const command of [
+    "onboarding_get",
+    "onboarding_update",
+    "onboarding_complete",
+    "onboarding_reset",
+  ]) {
+    assert.match(app, new RegExp(`invoke\\("${command}"`));
+    assert.match(rust, new RegExp(`fn ${command.replace("onboarding_", "onboarding_")}`));
+  }
+  assert.match(
+    app,
+    /async function allowOnboardingDisclosure[\s\S]{0,900}invoke\("request_consent"\)[\s\S]{0,180}invoke\("approve_consent"\)/,
+  );
+  assert.match(
+    app,
+    /onboardingUi\.next\.disabled\s*=\s*busy \|\|[\s\S]{0,240}onboardingApproved\(snapshot\)[\s\S]{0,180}onboardingPermissionsReady\(snapshot\)/,
+  );
+  assert.match(app, /await refreshOnboarding\(true\)/);
+  assert.match(
+    rust,
+    /fn approve_consent[\s\S]{0,760}refresh_data_disclosure\(&state, false\)/,
+  );
+});
+
+test("microphone preferences persist a stable endpoint and expose fallback without browser storage", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const runtime = fs.readFileSync(path.join(__dirname, "..", "src", "runtime.rs"), "utf8");
+  for (const id of [
+    "microphone-select",
+    "microphone-refresh",
+    "microphone-effective",
+    "microphone-result",
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `missing microphone control ${id}`);
+  }
+  assert.match(app, /invoke\("microphone_settings_get"\)/);
+  assert.match(app, /invoke\("save_microphone_selection",\s*\{\s*deviceId:/);
+  assert.match(app, /microphone\.effective\.fallback/);
+  assert.doesNotMatch(
+    app,
+    /(?:localStorage\.setItem|sessionStorage\.setItem)[^;\n]*microphone/i,
+  );
+  assert.match(main, /fn save_microphone_selection[\s\S]{0,700}state\.controller\.select_microphone/);
+  assert.match(runtime, /RuntimeCommand::SelectMicrophone[\s\S]{0,300}audio\.select_microphone/);
+});
+
+test("automatic brain start is configurable without passing keys to external services", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  assert.match(html, /id="brain-auto-start"/);
+  assert.match(app, /invoke\("brain_settings_get"\)/);
+  assert.match(app, /invoke\("save_brain_settings",\s*\{\s*settings:\s*\{\s*autoStart:/);
+  assert.match(
+    main,
+    /let ensured = if state\.brain_settings\.current\(\)\.auto_start[\s\S]{0,420}owner_token:\s*None/,
+  );
+  assert.match(
+    main,
+    /if !auto_start \{[\s\S]{0,700}brain_restart_skipped[\s\S]{0,300}return Ok\(\(\)\)/,
+  );
+});
+
+test("memory and per-app notes stay local by default and are wired into sessions", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const session = fs.readFileSync(path.join(__dirname, "..", "src", "session.rs"), "utf8");
+  const core = fs.readFileSync(path.join(__dirname, "..", "..", "core", "src", "session.rs"), "utf8");
+  assert.match(html, /id="memory-enabled"/);
+  assert.match(html, /id="app-notes-enabled"/);
+  assert.match(html, /id="app-note-text"[^>]*maxlength="200"/);
+  assert.match(app, /invoke\("save_content_settings"/);
+  assert.match(app, /invoke\("memory_clear"\)/);
+  assert.match(app, /invoke\("app_notes_add",\s*\{\s*app,\s*note\s*\}\)/);
+  assert.doesNotMatch(app, /localStorage\.setItem\([^\n]*(?:memory|app.?notes)/i);
+  assert.match(main, /fn save_content_settings[\s\S]{0,900}state\.content_settings\.save/);
+  assert.match(session, /TaskOrigin::User[\s\S]{0,500}memory\.record/);
+  assert.match(session, /options\.app_notes = self\.content_settings\.current\(\)\.app_notes_enabled/);
+  assert.match(core, /app_notes: Some\(self\.cfg\.app_notes\)/);
+  assert.match(core, /pub fn set_memory[\s\S]{0,180}MEMORY_SET/);
+});
+
+test("safety settings persist a bounded countdown and fail closed on timeout", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const session = fs.readFileSync(path.join(__dirname, "..", "src", "session.rs"), "utf8");
+  const core = fs.readFileSync(path.join(__dirname, "..", "..", "core", "src", "session.rs"), "utf8");
+  assert.match(html, /id="safety-confirm-risky"/);
+  assert.match(html, /id="safety-countdown"[^>]*min="1"[^>]*max="10"/);
+  assert.match(app, /invoke\("save_safety_settings"/);
+  assert.match(main, /fn save_safety_settings[\s\S]{0,900}state\.safety_settings\.save/);
+  assert.match(session, /options\.confirmations = safety\.confirm_risky/);
+  assert.match(session, /options\.confirm_countdown = f64::from\(safety\.countdown_s\)/);
+  assert.match(core, /set_confirm_countdown[\s\S]{0,300}clamp\(1\.0, 10\.0\)/);
+  assert.match(core, /deny_pending_confirmation\("confirmation timed out"\)/);
+  assert.match(core, /approved: false/);
+});
+
+test("diagnostic copy is an explicit UI action over a bounded, detail-free report", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const report = fs.readFileSync(
+    path.join(__dirname, "..", "src", "diagnostic_report.rs"),
+    "utf8",
+  );
+  assert.match(html, /id="about-version"/);
+  assert.match(html, /id="diagnostic-copy"/);
+  assert.match(app, /invoke\("app_version"\)/);
+  assert.match(app, /invoke\("diagnostic_report_copy"\)/);
+  assert.match(app, /diagnosticNotice = \{ tone: "bad", key: "about\.copyFailed" \}/);
+  assert.match(main, /fn diagnostic_report_copy[\s\S]{0,400}set_clipboard_text/);
+  assert.match(report, /const EVENTS: &\[&str\]/);
+  assert.match(report, /let Some\(\(timestamp, event, _detail\)\)/);
+  assert.doesNotMatch(report, /PREFIXES\.iter/);
+  assert.match(report, /SENTINEL-allowed-event-detail/);
+});
+
+test("privacy status exposes the effective capture source without offering unsafe password toggles", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const policy = fs.readFileSync(
+    path.join(__dirname, "..", "src", "privacy_policy.rs"),
+    "utf8",
+  );
+  assert.match(html, /id="privacy-card"/);
+  assert.match(html, /id="privacy-scope"/);
+  assert.match(html, /id="privacy-overlay"/);
+  assert.match(html, /id="privacy-passwords"/);
+  assert.doesNotMatch(html, /id="[^"]*password[^"]*"\s+type="checkbox"/i);
+  assert.match(app, /invoke\("privacy_capture_policy"\)/);
+  assert.match(main, /privacy_capture_policy[\s\S]{0,600}PrivacyCapturePolicy::inspect/);
+  assert.match(policy, /capture_scope != CaptureScope::SingleApp/);
+  assert.match(policy, /password_manager_protection: true/);
+});
+
+test("Windows capability readiness shows bounded states and direct recovery paths", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const module = fs.readFileSync(
+    path.join(__dirname, "..", "src", "capability_readiness.rs"),
+    "utf8",
+  );
+  assert.match(html, /id="capability-readiness-card"/);
+  assert.match(html, /id="capability-list"/);
+  assert.match(html, /id="onboarding-capability-list"/);
+  assert.match(html, /id="capability-recheck"/);
+  assert.match(app, /invoke\("capability_readiness_get"\)/);
+  assert.match(app, /invoke\("open_sound_settings"\)/);
+  assert.match(app, /const capabilityIds = \["capture", "microphone", "speaker", "input", "passwordMask"\]/);
+  assert.match(app, /check\.id === "microphone" \? "voice" : check\.id === "speaker" \? "sound" : "recheck"/);
+  assert.match(app, /activatePane\("voice"\)[\s\S]{0,260}microphoneSelect\.focus\(\)/);
+  assert.match(app, /step === "permissions"[\s\S]{0,180}refreshCapabilityReadiness\(\)/);
+  assert.match(app, /await refreshCapabilityReadiness\(true\)/);
+  assert.match(rust, /fn capability_readiness_get\(\)[\s\S]{0,180}capability_readiness::inspect\(\)/);
+  assert.match(rust, /mode == "drive"[\s\S]{0,260}drive_block_reason/);
+  assert.match(module, /pub enum CapabilityState[\s\S]{0,120}Ready[\s\S]{0,120}NeedsAttention[\s\S]{0,120}Unavailable/);
+  for (const id of ["capture", "microphone", "speaker", "input", "passwordMask"]) {
+    assert.ok(catalog.languages["zh-CN"][`capabilities.item.${id}`]);
+    assert.ok(catalog.languages["en-US"][`capabilities.item.${id}`]);
+  }
+  assert.match(catalog.languages["zh-CN"]["capabilities.body"], /不会截取画面/);
+  assert.match(catalog.languages["en-US"]["capabilities.body"], /neither capture pixels nor open audio streams/);
+});
+
+test("Windows login startup is current-user only and separate from brain or screen sharing", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const startup = fs.readFileSync(
+    path.join(__dirname, "..", "src", "startup_registration.rs"),
+    "utf8",
+  );
+  assert.match(html, /id="startup-registration-enabled"/);
+  assert.match(app, /invoke\("startup_registration_get"\)/);
+  assert.match(app, /invoke\("set_startup_registration",\s*\{\s*enabled\s*\}\)/);
+  assert.match(
+    catalog.languages["en-US"]["startupRegistration.body"],
+    /does not by itself start/i,
+  );
+  assert.match(main, /fn set_startup_registration[\s\S]{0,240}startup_registration::set_enabled/);
+  assert.match(startup, /HKEY_CURRENT_USER/);
+  assert.match(startup, /CurrentVersion\\Run/);
+  assert.match(startup, /--startup/);
+  assert.doesNotMatch(startup, /HKEY_LOCAL_MACHINE|RunServices|ScheduledTask/);
+});
+
+test("the tray exposes live status, unified stop, and direct navigation without task content", () => {
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const presence = fs.readFileSync(
+    path.join(__dirname, "..", "src", "tray_presence.rs"),
+    "utf8",
+  );
+  assert.match(main, /MenuItem::with_id\(app, "stop"/);
+  assert.match(main, /MenuItem::with_id\(app, "history"/);
+  assert.match(main, /MenuItem::with_id\(app, "models"/);
+  assert.match(main, /MenuItem::with_id\(app, "system"/);
+  assert.match(main, /stop_active_work\(&state\.controller, &state\.session\)/);
+  assert.match(main, /set_tooltip\(Some\(presence\.tooltip\(chinese\)\)\)/);
+  assert.match(app, /subscribeTauriEvent\("freefall-navigate"/);
+  assert.match(app, /if \(paneMeta\[event\.payload\]\) activatePane\(event\.payload\)/);
+  assert.match(presence, /pending_confirmation[\s\S]{0,400}live_active/);
+  assert.doesNotMatch(presence, /title|transcript|task_text/);
 });
 
 test("expand and collapse labels are localized DOM text instead of CSS copy", () => {
@@ -323,5 +727,98 @@ test("DOM translation updates text, bound attributes, and the document language"
   assert.equal(
     attributeElement.getAttribute("placeholder"),
     "Required for background mode, for example notepad",
+  );
+});
+
+test("provider health guidance is localized and recovery actions stay bounded", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "provider_health.rs"), "utf8");
+  for (const kind of [
+    "missingKey",
+    "invalidKey",
+    "quotaExhausted",
+    "rateLimited",
+    "modelUnavailable",
+    "serviceUnavailable",
+    "network",
+  ]) {
+    assert.ok(catalog.languages["zh-CN"][`providerHealth.title.${kind}`]);
+    assert.ok(catalog.languages["en-US"][`providerHealth.title.${kind}`]);
+    assert.ok(catalog.languages["zh-CN"][`providerHealth.guidance.${kind}`]);
+    assert.ok(catalog.languages["en-US"][`providerHealth.guidance.${kind}`]);
+    assert.ok(rust.includes(`"${kind}"`), `Rust classifier must emit ${kind}`);
+  }
+  assert.ok(html.includes('id="provider-health"'));
+  assert.ok(html.includes('id="provider-health-settings"'));
+  assert.ok(html.includes('id="provider-health-retry"'));
+  assert.match(app, /buttons\.providerHealthSettings\.addEventListener\("click", \(\) => activatePane\("models"\)\)/);
+  assert.match(app, /health\.sequence <= lastRetriedProviderSequence/);
+  assert.match(app, /health\.retryable/);
+  assert.match(app, /activeTaskState\(next\.currentTask\)/);
+  assert.match(app, /livePhaseActive\(next\.live\?\.phase\)/);
+});
+
+test("saving a planner model applies the backend disclosure snapshot instead of a stale one", () => {
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const save = app.match(/async function savePlanningModel\(\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  assert.ok(save.length > 100);
+  assert.match(save, /finishBusy\(\)/);
+  assert.doesNotMatch(save, /busy = false/);
+});
+
+test("speech input can manage bundled on-device models and isolate cloud credentials", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const sttRust = fs.readFileSync(path.join(__dirname, "..", "src", "stt_settings.rs"), "utf8");
+  const python = fs.readFileSync(
+    path.join(__dirname, "..", "..", "..", "src", "freefall", "config.py"),
+    "utf8",
+  );
+
+  assert.match(html, /id="stt-card"/);
+  assert.match(html, /<option\s+value="local"\s+disabled/);
+  assert.match(html, /id="stt-local-panel"/);
+  assert.match(html, /id="stt-local-models"/);
+  assert.match(html, /data-i18n="stt\.local\.capability\.notChecked"/);
+  assert.match(html, /id="stt-live-blocked"[^>]+data-i18n="stt\.liveBlocked"/);
+  assert.match(app, /byId\("stt-live-blocked"\)\.hidden = !localMode/);
+  assert.ok(catalog.languages["zh-CN"]["stt.liveBlocked"]);
+  assert.ok(catalog.languages["en-US"]["stt.liveBlocked"]);
+  assert.match(html, /id="stt-api-key"[\s\S]{0,160}\btype="password"/);
+  assert.match(html, /id="stt-api-key"[\s\S]{0,160}\bautocomplete="off"/);
+  assert.doesNotMatch(
+    html.match(/<input\b[^>]*\bid="stt-api-key"[^>]*>/s)?.[0] ?? "",
+    /\bvalue\s*=/i,
+  );
+  for (const provider of ["openai", "gemini", "deepseek"]) {
+    assert.ok(catalog.languages["zh-CN"][`stt.provider.${provider}`]);
+    assert.ok(catalog.languages["en-US"][`stt.provider.${provider}`]);
+  }
+  assert.match(app, /invoke\("stt_settings_get"\)/);
+  assert.match(app, /invoke\("save_stt_settings",\s*\{\s*settings\s*\}\)/);
+  assert.match(app, /invoke\("save_stt_api_key",\s*\{\s*provider,\s*apiKey\s*\}\)/);
+  assert.match(app, /invoke\("clear_stt_api_key",\s*\{\s*provider\s*\}\)/);
+  assert.match(app, /invoke\("install_local_speech_model",\s*\{\s*spec\s*\}\)/);
+  assert.match(app, /invoke\("cancel_local_speech_model"\)/);
+  assert.match(app, /invoke\("remove_local_speech_model",\s*\{\s*spec\s*\}\)/);
+  assert.match(app, /localOption\.disabled = !localAvailable/);
+  assert.match(app, /model\.state\?\.kind === "ready"/);
+  assert.match(sttRust, /FREEFALL_STT_LANGUAGE/);
+  assert.match(rust, /stt_credentials::runtime_environment\(provider\)/);
+  assert.match(rust, /LocalSpeechManager/);
+  assert.match(rust, /download and verify the selected on-device speech model first/);
+  assert.match(rust, /stt:google/);
+  assert.match(rust, /stop_voice_input_for_runtime_change\(&state\)/);
+  assert.match(python, /APP_STT_KEY_ENVS/);
+  assert.match(python, /FREEFALL_APP_STT_OPENAI_API_KEY/);
+  const lockScript = fs.readFileSync(path.join(__dirname, "..", "..", "..", "scripts", "dmg_brain.py"), "utf8");
+  const stage = fs.readFileSync(path.join(__dirname, "..", "packaging", "stage-brain-runtime.ps1"), "utf8");
+  assert.match(lockScript, /"windows":[\s\S]{0,120}BRAIN_EXTRAS/);
+  assert.match(stage, /onnxruntime, onnx_asr, numpy/);
+  assert.doesNotMatch(
+    app,
+    /(?:localStorage\.setItem|sessionStorage\.setItem)[^;\n]*(?:sttApiKey|apiKey)/i,
   );
 });

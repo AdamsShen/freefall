@@ -109,6 +109,11 @@
           <p class="copy" data-i18n="home.consent.body">
             只有你明确允许后才会开始共享。你可以拒绝，拒绝后不会发送屏幕内容，也不会启动需要屏幕的会话。
           </p>
+          <div class="disclosure">
+            <strong data-i18n="disclosure.title">当前配置的数据接收方</strong>
+            <ul id="disclosure-recipients"></ul>
+            <p id="disclosure-status" class="muted"></p>
+          </div>
         </div>
         <div class="actions">
           <button id="request" class="primary" data-i18n="home.consent.request">开始授权</button>
@@ -171,6 +176,26 @@
           </div>
         </details>
         <p id="session-error" class="notice" hidden></p>
+        <section id="session-recovery" class="notice provider-health" hidden>
+          <div class="provider-health-copy">
+            <strong data-i18n="sessionRecovery.title">会话没有继续</strong>
+            <p data-i18n="sessionRecovery.body">会话可能因屏幕捕获、设备权限或连接中断而停止。当前工作模式和 Live 配置会保留，实时音频随断线停止；修复后可以重新连接。</p>
+          </div>
+          <div class="provider-health-actions">
+            <button id="session-recovery-system" type="button" data-i18n="sessionRecovery.openSystem">打开系统状态</button>
+            <button id="session-recovery-reconnect" class="primary" type="button" data-i18n="sessionRecovery.reconnect">重新连接</button>
+          </div>
+        </section>
+        <section id="provider-health" class="notice provider-health" hidden>
+          <div class="provider-health-copy">
+            <strong id="provider-health-title"></strong>
+            <p id="provider-health-guidance"></p>
+          </div>
+          <div class="provider-health-actions">
+            <button id="provider-health-settings" type="button" data-i18n="providerHealth.openSettings">打开模型服务</button>
+            <button id="provider-health-retry" type="button" data-i18n="providerHealth.retry">重试这个任务</button>
+          </div>
+        </section>
         <div class="task-composer">
           <label class="field-label" for="task-text" data-i18n="home.connect.taskLabel">交给 Freefall 的任务</label>
           <div class="submit-row">
@@ -178,6 +203,53 @@
             <button id="task-submit" class="primary" data-i18n="home.connect.start">开始</button>
           </div>
         </div>
+
+        <section id="current-work-card" class="card current-work-card" aria-live="polite" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow" data-i18n="currentWork.eyebrow">当前任务</p>
+              <h2 id="current-work-title" data-i18n="currentWork.titleFallback">有任务正在推进</h2>
+              <p id="current-work-notes" class="copy" data-i18n="currentWork.waiting">等待 Freefall 的下一步。</p>
+            </div>
+            <span id="current-work-state" class="phase"></span>
+          </div>
+          <div class="current-work-actions">
+            <span id="current-work-elapsed" class="muted"></span>
+            <button id="home-stop" class="danger" data-i18n="currentWork.stop">停止当前工作</button>
+          </div>
+          <p id="current-work-result" class="result bad" hidden></p>
+        </section>
+
+        <section id="current-answer-card" class="card current-answer-card" aria-live="polite" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow" data-i18n="answer.eyebrow">当前回答</p>
+              <h2 data-i18n="answer.title">Freefall 的回答</h2>
+            </div>
+          </div>
+          <p id="current-answer-text" class="current-answer-text"></p>
+          <div class="actions answer-actions">
+            <button id="answer-dismiss" class="ghost" data-i18n="answer.dismiss">关闭</button>
+            <button id="answer-copy" data-i18n="answer.copy">复制</button>
+            <button id="answer-insert" data-i18n="answer.insert">填入任务框</button>
+            <button id="answer-insert-app" class="primary" data-i18n="answer.insertToApp">插入到前台应用</button>
+          </div>
+          <p id="current-answer-app-result" class="result" hidden></p>
+          <p id="current-answer-result" class="result" hidden></p>
+        </section>
+
+        <section id="recent-card" class="card recent-card" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow" data-i18n="recent.eyebrow">任务记录</p>
+              <h2 data-i18n="recent.title">最近任务</h2>
+            </div>
+            <button id="recent-see-all" class="ghost" data-i18n="recent.seeAll">查看全部</button>
+          </div>
+          <div id="recent-list" class="recent-list">
+            <p class="muted" data-i18n="recent.loading">正在读取最近任务…</p>
+          </div>
+        </section>
       </section>
 
       <section id="drive-consent-card" class="card confirm-card" data-pane="global" hidden>
@@ -251,6 +323,81 @@
         </details>
       </section>
 
+      <section id="stt-card" class="card speech-card" data-pane="voice">
+        <div class="live-heading">
+          <div>
+            <p class="eyebrow" data-i18n="stt.eyebrow">语音输入</p>
+            <h2 data-i18n="stt.title">按住说话时如何把语音变成文字</h2>
+            <p class="copy" data-i18n="stt.body">默认关闭。开启云端语音输入后，录音会交给所选的语音识别服务；普通任务文字仍交给当前任务模型。</p>
+          </div>
+          <span id="stt-status" class="phase" data-i18n="stt.status.off">已关闭</span>
+        </div>
+        <div class="speech-grid">
+          <label>
+            <span data-i18n="stt.engineLabel">语音输入方式</span>
+            <select id="stt-engine">
+              <option value="off" data-i18n="stt.engine.off">关闭按住说话</option>
+              <option value="cloud_openai" data-i18n="stt.engine.openai">OpenAI 云端语音识别</option>
+              <option value="cloud_gemini" data-i18n="stt.engine.gemini">Google Gemini 云端语音识别</option>
+              <option value="cloud_deepseek" data-i18n="stt.engine.deepseek">DeepSeek 云端语音识别</option>
+              <option value="local" disabled data-i18n="stt.engine.local">本机语音模型（离线）</option>
+            </select>
+          </label>
+          <label>
+            <span data-i18n="stt.languageLabel">说话语言</span>
+            <select id="stt-language">
+              <option value="" data-i18n="stt.language.auto">自动识别</option>
+              <option value="zh" data-i18n="stt.language.zh">中文</option>
+              <option value="en" data-i18n="stt.language.en">英语</option>
+              <option value="es" data-i18n="stt.language.es">西班牙语</option>
+              <option value="fr" data-i18n="stt.language.fr">法语</option>
+              <option value="de" data-i18n="stt.language.de">德语</option>
+              <option value="pt" data-i18n="stt.language.pt">葡萄牙语</option>
+              <option value="ar" data-i18n="stt.language.ar">阿拉伯语</option>
+              <option value="hi" data-i18n="stt.language.hi">印地语</option>
+              <option value="ja" data-i18n="stt.language.ja">日语</option>
+              <option value="ko" data-i18n="stt.language.ko">韩语</option>
+              <option value="ru" data-i18n="stt.language.ru">俄语</option>
+            </select>
+          </label>
+        </div>
+        <p id="stt-local-help" class="copy" data-i18n="stt.local.capability.notChecked">正在检查本机语音模型是否可用。</p>
+        <p id="stt-live-blocked" class="notice" data-i18n="stt.liveBlocked" hidden>本机语音输入开启时，Live 会保持关闭，因为 Live 会把麦克风音频发送给所选模型。</p>
+        <div id="stt-local-panel" hidden>
+          <label id="stt-local-model-row" hidden>
+            <span data-i18n="stt.localModel.label">已下载的本机模型</span>
+            <select id="stt-local-model"></select>
+          </label>
+          <h3 data-i18n="stt.localModel.manage">本机语音模型</h3>
+          <p class="copy" data-i18n="stt.localModel.manageHelp">模型只在这台电脑上运行和保存。选择具体模型后才下载；下载有进度，可取消，完成后可删除。</p>
+          <div id="stt-local-models" class="local-speech-models"></div>
+        </div>
+        <div class="actions">
+          <button id="stt-save" data-i18n="stt.save">应用语音输入设置</button>
+        </div>
+        <p class="copy" data-i18n="stt.restartNote">设置只应用于 Freefall 自己启动的本机 brain。切换方式会先结束正在进行的按住说话和 Live，再重启应用管理的 brain；外部启动的 brain 不会被改动。</p>
+        <div id="stt-key-panel" hidden>
+          <label>
+            <span><span id="stt-key-label">OpenAI</span> <span data-i18n="stt.key.label">语音输入密钥</span> <strong id="stt-key-state" data-i18n="stt.key.notConfigured">未配置</strong></span>
+            <input
+              id="stt-api-key"
+              type="password"
+              maxlength="512"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="输入新的语音输入 API 密钥"
+              data-i18n-attr="placeholder:stt.key.placeholder"
+            />
+          </label>
+          <div class="actions">
+            <button id="stt-key-save" data-i18n="stt.key.save">保存语音输入密钥</button>
+            <button id="stt-key-clear" data-i18n="stt.key.clear">清除语音输入密钥</button>
+          </div>
+          <p class="copy" data-i18n="stt.key.help">密钥只写入 Windows 凭据管理器中的独立语音输入槽位，保存后立即清空输入框；界面不会读回密钥，也不会用它代替任务模型或 Live 的密钥。</p>
+        </div>
+        <p id="stt-notice" class="result" hidden></p>
+      </section>
+
       <section id="speech-card" class="card speech-card" data-pane="voice">
         <div class="live-heading">
           <div>
@@ -308,6 +455,25 @@
           <button id="speech-stop" data-i18n="speech.stop">立即停播</button>
         </div>
         <p id="speech-error" class="result bad" hidden></p>
+      </section>
+
+      <section id="microphone-card" class="card" data-pane="voice">
+        <div>
+          <p class="eyebrow" data-i18n="microphone.eyebrow">麦克风</p>
+          <h2 data-i18n="microphone.title">选择按住说话和 Live 使用的收音设备</h2>
+          <p class="copy" data-i18n="microphone.body">默认跟随 Windows 系统设备。选择会被记住；所选设备暂时断开时安全回退到系统默认，重新接入后恢复选择。</p>
+        </div>
+        <label class="language-setting">
+          <span data-i18n="microphone.label">输入设备</span>
+          <select id="microphone-select">
+            <option value="" data-i18n="microphone.systemDefault">系统默认</option>
+          </select>
+        </label>
+        <div class="actions">
+          <button id="microphone-refresh" data-i18n="microphone.refresh">重新检查设备</button>
+        </div>
+        <p id="microphone-effective" class="muted"></p>
+        <p id="microphone-result" class="result" aria-live="polite"></p>
       </section>
 
       <section id="overlay-card" class="card" data-pane="teaching" hidden>
@@ -406,6 +572,139 @@
           </article>
         </div>
       </details>
+
+      <section id="capability-readiness-card" class="card" data-pane="system">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow" data-i18n="capabilities.eyebrow">Windows 能力</p>
+            <h2 data-i18n="capabilities.title">检查屏幕、声音与桌面交互</h2>
+            <p class="copy" data-i18n="capabilities.body">每项能力都会显示“已就绪”“需要处理”或“不可用”，并给出对应的修复入口。这里的检查不会截取画面，也不会打开音频流。</p>
+          </div>
+          <span id="capability-summary" class="phase" data-i18n="common.checking">检查中</span>
+        </div>
+        <div id="capability-list" class="capability-list" aria-live="polite"></div>
+        <p id="capability-result" class="result" aria-live="polite" hidden></p>
+        <div class="actions">
+          <button id="capability-recheck" data-i18n="capabilities.recheck">重新检查全部能力</button>
+        </div>
+      </section>
+
+      <section id="planning-model-card" class="card model-service-card" data-pane="models">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow" data-i18n="planningModel.eyebrow">普通任务规划模型</p>
+            <h2 data-i18n="planningModel.title">选择 Provider 与模型</h2>
+            <p class="copy" data-i18n="planningModel.body">普通语音和文本任务可分别选择云端 Provider，或使用本机 Ollama。密钥按 Provider 分开保存，一次只把当前所选模型的密钥交给应用自己启动的 brain。</p>
+          </div>
+          <span id="planning-model-state" class="phase" data-i18n="common.checking">检查中</span>
+        </div>
+        <div class="advanced-grid model-service-grid">
+          <label>
+            <span data-i18n="planningModel.provider">Provider</span>
+            <select id="planning-provider-select">
+              <option value="openrouter" data-i18n="planningModel.provider.openrouter">OpenRouter</option>
+              <option value="openai" data-i18n="planningModel.provider.openai">OpenAI</option>
+              <option value="anthropic" data-i18n="planningModel.provider.anthropic">Anthropic</option>
+              <option value="gemini" data-i18n="planningModel.provider.gemini">Gemini</option>
+              <option value="deepseek" data-i18n="planningModel.provider.deepseek">DeepSeek</option>
+              <option value="local" data-i18n="planningModel.provider.local">本机 Ollama</option>
+              <option value="demo" data-i18n="planningModel.provider.demo">离线 Demo</option>
+            </select>
+          </label>
+          <label>
+            <span data-i18n="planningModel.model">模型名称</span>
+            <input id="planning-model-name" type="text" maxlength="256" spellcheck="false" autocomplete="off" list="planning-ollama-model-list" />
+            <datalist id="planning-ollama-model-list"></datalist>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="planning-model-save" class="primary" data-i18n="planningModel.save">保存并用于普通任务</button>
+          <button id="planning-readiness-check" data-i18n="planningModel.readiness.check">检查可用性</button>
+        </div>
+        <p id="planning-model-current" class="copy"></p>
+        <p id="planning-model-result" class="result" aria-live="polite" hidden></p>
+        <div id="planning-readiness" class="model-readiness" aria-live="polite" hidden>
+          <p id="planning-readiness-detail" class="copy"></p>
+          <p id="planning-ollama-models" class="copy" hidden></p>
+          <div class="actions">
+            <button id="planning-readiness-action" hidden></button>
+          </div>
+        </div>
+
+        <div class="live-key-list">
+          <div class="live-key-row" data-planning-provider="openrouter">
+            <div class="live-key-heading">
+              <strong data-i18n="planningModel.provider.openrouter">OpenRouter</strong>
+              <span id="planning-key-state-openrouter" class="phase" data-i18n="common.checking">检查中</span>
+            </div>
+            <label class="secret-field">
+              <span data-i18n="planningModel.key.label">API 密钥</span>
+              <input id="planning-key-openrouter" type="password" maxlength="512" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="输入新的 API 密钥" data-i18n-attr="placeholder:planningModel.key.placeholder" />
+            </label>
+            <div class="actions">
+              <button id="planning-key-save-openrouter" class="primary" data-i18n="planningModel.key.save">保存密钥</button>
+              <button id="planning-key-clear-openrouter" data-i18n="planningModel.key.clear">清除密钥</button>
+            </div>
+          </div>
+          <div class="live-key-row" data-planning-provider="openai">
+            <div class="live-key-heading">
+              <strong data-i18n="planningModel.provider.openai">OpenAI</strong>
+              <span id="planning-key-state-openai" class="phase" data-i18n="common.checking">检查中</span>
+            </div>
+            <label class="secret-field">
+              <span data-i18n="planningModel.key.label">API 密钥</span>
+              <input id="planning-key-openai" type="password" maxlength="512" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="输入新的 API 密钥" data-i18n-attr="placeholder:planningModel.key.placeholder" />
+            </label>
+            <div class="actions">
+              <button id="planning-key-save-openai" class="primary" data-i18n="planningModel.key.save">保存密钥</button>
+              <button id="planning-key-clear-openai" data-i18n="planningModel.key.clear">清除密钥</button>
+            </div>
+          </div>
+          <div class="live-key-row" data-planning-provider="anthropic">
+            <div class="live-key-heading">
+              <strong data-i18n="planningModel.provider.anthropic">Anthropic</strong>
+              <span id="planning-key-state-anthropic" class="phase" data-i18n="common.checking">检查中</span>
+            </div>
+            <label class="secret-field">
+              <span data-i18n="planningModel.key.label">API 密钥</span>
+              <input id="planning-key-anthropic" type="password" maxlength="512" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="输入新的 API 密钥" data-i18n-attr="placeholder:planningModel.key.placeholder" />
+            </label>
+            <div class="actions">
+              <button id="planning-key-save-anthropic" class="primary" data-i18n="planningModel.key.save">保存密钥</button>
+              <button id="planning-key-clear-anthropic" data-i18n="planningModel.key.clear">清除密钥</button>
+            </div>
+          </div>
+          <div class="live-key-row" data-planning-provider="gemini">
+            <div class="live-key-heading">
+              <strong data-i18n="planningModel.provider.gemini">Gemini</strong>
+              <span id="planning-key-state-gemini" class="phase" data-i18n="common.checking">检查中</span>
+            </div>
+            <label class="secret-field">
+              <span data-i18n="planningModel.key.label">API 密钥</span>
+              <input id="planning-key-gemini" type="password" maxlength="512" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="输入新的 API 密钥" data-i18n-attr="placeholder:planningModel.key.placeholder" />
+            </label>
+            <div class="actions">
+              <button id="planning-key-save-gemini" class="primary" data-i18n="planningModel.key.save">保存密钥</button>
+              <button id="planning-key-clear-gemini" data-i18n="planningModel.key.clear">清除密钥</button>
+            </div>
+          </div>
+          <div class="live-key-row" data-planning-provider="deepseek">
+            <div class="live-key-heading">
+              <strong data-i18n="planningModel.provider.deepseek">DeepSeek</strong>
+              <span id="planning-key-state-deepseek" class="phase" data-i18n="common.checking">检查中</span>
+            </div>
+            <label class="secret-field">
+              <span data-i18n="planningModel.key.label">API 密钥</span>
+              <input id="planning-key-deepseek" type="password" maxlength="512" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="输入新的 API 密钥" data-i18n-attr="placeholder:planningModel.key.placeholder" />
+            </label>
+            <div class="actions">
+              <button id="planning-key-save-deepseek" class="primary" data-i18n="planningModel.key.save">保存密钥</button>
+              <button id="planning-key-clear-deepseek" data-i18n="planningModel.key.clear">清除密钥</button>
+            </div>
+          </div>
+        </div>
+        <p class="copy" data-i18n="planningModel.help">保存云端密钥前会用一次免费的模型列表请求验证；断网或对方服务异常时仍可保存并标为未验证。本机 Ollama 不需要密钥，模型需由你自行安装。云端密钥只保存在 Windows 凭据管理器；界面只显示是否已配置，不会读回或显示密钥内容。</p>
+      </section>
 
       <section id="model-service-card" class="card model-service-card" data-pane="models">
         <div class="section-heading">
@@ -554,6 +853,193 @@
         <p id="language-resolved" class="muted"></p>
       </section>
 
+      <section class="card compact" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="onboarding.eyebrow">首次设置</p>
+          <h2 data-i18n="onboarding.replay.title">重新检查授权与能力</h2>
+          <p class="copy" data-i18n="onboarding.replay.body">重新打开首次引导，不会删除模型密钥、历史或已有设置。</p>
+        </div>
+        <button id="onboarding-run" data-i18n="onboarding.replay.action">重新运行引导</button>
+      </section>
+
+      <section id="about-card" class="card compact" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="about.eyebrow">关于</p>
+          <h2>Freefall <span id="about-version" class="phase"></span></h2>
+          <p class="copy" data-i18n="about.body">开源、模型无关的 Windows 桌面助手。功能以 Mac 版为基线，并保留 Windows 的多步骤教学、标注恢复、可选 Magpie 和双语界面。</p>
+        </div>
+        <div>
+          <button id="diagnostic-copy" data-i18n="about.copy">复制诊断报告</button>
+          <p class="muted" data-i18n="about.privacy">报告只含版本、运行状态、所选模型名称、能力是否就绪和白名单诊断事件名称；不含密钥、任务正文、错误详情、屏幕画面或语音转录。</p>
+        </div>
+        <p id="diagnostic-result" class="result" aria-live="polite" hidden></p>
+      </section>
+
+      <section id="privacy-card" class="card" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="privacy.eyebrow">隐私与捕获</p>
+          <h2 data-i18n="privacy.title">查看此刻实际会发送什么</h2>
+          <p class="copy" data-i18n="privacy.body">这里显示当前会话的有效捕获范围。整屏模式可以看到其他窗口；单应用模式只捕获指定应用。隐私策略只在本机执行，不需要把屏幕内容保存到设置文件。</p>
+        </div>
+        <div class="privacy-grid">
+          <div>
+            <span data-i18n="privacy.state.label">当前状态</span>
+            <strong id="privacy-state"></strong>
+          </div>
+          <div>
+            <span data-i18n="privacy.mode.label">有效工作模式</span>
+            <strong id="privacy-mode"></strong>
+          </div>
+          <div>
+            <span data-i18n="privacy.scope.label">捕获来源</span>
+            <strong id="privacy-scope"></strong>
+          </div>
+          <div id="privacy-target-row" hidden>
+            <span data-i18n="privacy.target.label">目标应用</span>
+            <strong id="privacy-target"></strong>
+          </div>
+          <div>
+            <span data-i18n="privacy.annotations.label">屏幕标注</span>
+            <strong id="privacy-annotations"></strong>
+          </div>
+          <div>
+            <span data-i18n="privacy.overlay.label">Freefall 浮层</span>
+            <strong id="privacy-overlay"></strong>
+          </div>
+          <div>
+            <span data-i18n="privacy.passwords.label">密码管理器保护</span>
+            <strong id="privacy-passwords"></strong>
+          </div>
+        </div>
+        <p id="privacy-result" class="result" aria-live="polite" hidden></p>
+        <p class="muted" data-i18n="privacy.notes">密码遮罩固定开启，不能在此关闭；遮罩检查失败时会停止显示浮层。更改捕获范围或让模型查看标注后，需要重新连接会话才会作用于下一帧。</p>
+        <div class="actions">
+          <button id="privacy-open-home" data-i18n="privacy.openHome">调整屏幕来源</button>
+          <button id="privacy-open-teaching" data-i18n="privacy.openTeaching">设置模型是否看见标注</button>
+        </div>
+      </section>
+
+      <section id="safety-card" class="card" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="safety.eyebrow">安全控制</p>
+          <h2 data-i18n="safety.title">确认风险操作并限制等待时间</h2>
+          <p class="copy" data-i18n="safety.body">关闭普通风险确认后，计划模型不再为一般操作请求确认；关闭窗口、退出应用、删除等破坏性操作仍会要求确认，不能一并关闭。Drive 还会单独要求授权，Esc Esc 始终立即停止。</p>
+        </div>
+        <label class="capture-toggle">
+          <input id="safety-confirm-risky" type="checkbox" />
+          <span data-i18n="safety.confirmRisky">发送、删除或支付等风险操作前先询问我</span>
+        </label>
+        <label class="language-setting">
+          <span data-i18n="safety.countdown">未回答时自动拒绝的等待时间（1–10 秒）</span>
+          <input id="safety-countdown" type="number" min="1" max="10" step="1" inputmode="numeric" />
+        </label>
+        <button id="safety-save" class="primary" data-i18n="safety.save">保存安全设置</button>
+        <p class="muted" data-i18n="safety.notes">等待时间会立即作用于当前会话。普通风险确认开关在下一次连接会话时生效。Windows 当前没有与 Mac 指针容差等价的可配置项；确认和停止仍按实际命令坐标执行。</p>
+        <p id="safety-result" class="result" aria-live="polite" hidden></p>
+      </section>
+
+      <section id="memory-card" class="card" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="memory.eyebrow">记忆</p>
+          <h2 data-i18n="memory.title">记住近期任务和明确的偏好</h2>
+          <p class="copy" data-i18n="memory.body">内容只保存在这台电脑的 Freefall 数据目录。启用后，简短摘要会随任务发送给当前选择的任务理解模型，用来补充你的上下文；不会发送给其他应用或服务。</p>
+        </div>
+        <label class="capture-toggle">
+          <input id="memory-enabled" type="checkbox" />
+          <span data-i18n="memory.enabled">记住我最近的任务和明确说出的偏好</span>
+        </label>
+        <p id="memory-warning" class="result bad" hidden></p>
+        <div id="memory-list" class="content-list"></div>
+        <div class="actions">
+          <button id="memory-clear" data-i18n="memory.clear">清除记忆</button>
+        </div>
+        <p id="memory-result" class="result" aria-live="polite" hidden></p>
+      </section>
+
+      <section id="app-notes-card" class="card" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="appNotes.eyebrow">应用备注</p>
+          <h2 data-i18n="appNotes.title">只对某个应用生效的说明</h2>
+          <p class="copy" data-i18n="appNotes.body">例如某个邮箱里如何署名。备注只保存在本机，并且只会在 Freefall 正在操作或位于前台的正是该应用时，随请求发送给当前任务理解模型，不会用于其他应用。备注不会关闭操作确认。</p>
+        </div>
+        <label class="capture-toggle">
+          <input id="app-notes-enabled" type="checkbox" />
+          <span data-i18n="appNotes.enabled">允许把当前应用的备注发送给任务理解模型</span>
+        </label>
+        <p class="muted" data-i18n="appNotes.nextSession">开关变更会在下一次连接会话时生效。关闭后仍会保留本机备注，但不会发送。</p>
+        <div id="app-notes-list" class="content-list"></div>
+        <div class="advanced-grid note-grid">
+          <label>
+            <span data-i18n="appNotes.app">应用名称</span>
+            <input id="app-note-app" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="例如 Outlook" data-i18n-attr="placeholder:appNotes.appPlaceholder" />
+          </label>
+          <label>
+            <span data-i18n="appNotes.note">一行说明</span>
+            <input id="app-note-text" type="text" maxlength="200" autocomplete="off" placeholder="最多 200 个字符" data-i18n-attr="placeholder:appNotes.notePlaceholder" />
+          </label>
+        </div>
+        <div class="actions">
+          <button id="app-note-add" class="primary" data-i18n="appNotes.add">添加备注</button>
+          <button id="app-notes-clear" data-i18n="appNotes.clear">清除全部应用备注</button>
+        </div>
+        <p id="app-notes-result" class="result" aria-live="polite" hidden></p>
+      </section>
+
+      <section id="brain-auto-card" class="card compact" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="brainAuto.eyebrow">本机服务</p>
+          <h2 data-i18n="brainAuto.title">自动启动本机 brain</h2>
+          <p class="copy" data-i18n="brainAuto.body">默认开启。本机关联地址没有响应时，Freefall 用当前模型和密钥启动并管理自己的 brain；关闭后只连接你自行启动的服务，不会把密钥传给外部 brain。</p>
+        </div>
+        <label class="capture-toggle">
+          <input id="brain-auto-start" type="checkbox" />
+          <span data-i18n="brainAuto.enabled">自动启动并管理 Freefall 本机 brain</span>
+        </label>
+        <p id="brain-auto-result" class="result" aria-live="polite"></p>
+      </section>
+
+      <section id="startup-registration-card" class="card compact" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="startupRegistration.eyebrow">Windows 登录启动</p>
+          <h2 data-i18n="startupRegistration.title">登录 Windows 后打开 Freefall</h2>
+          <p class="copy" data-i18n="startupRegistration.body">只登记当前用户的启动项，不需要管理员权限。启动后默认藏在系统托盘，不弹出命令行窗口，也不等于自动启动 brain 或开始共享屏幕。</p>
+        </div>
+        <label class="capture-toggle">
+          <input id="startup-registration-enabled" type="checkbox" />
+          <span data-i18n="startupRegistration.enabled">登录 Windows 后启动 Freefall</span>
+        </label>
+        <p class="muted" data-i18n="startupRegistration.repair">如果系统里保留了旧安装位置的启动项，勾选并保存即可修复。</p>
+        <p id="startup-registration-result" class="result" aria-live="polite" hidden></p>
+      </section>
+
+      <section class="card shortcut-card" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="shortcuts.eyebrow">全局快捷键</p>
+          <h2 data-i18n="shortcuts.title">从任何应用控制 Freefall</h2>
+          <p class="copy" data-i18n="shortcuts.body">保存后立即生效。组合使用 ctrl、alt、shift、win 和一个主按键，例如 ctrl+shift+space；可选的停止和打开快捷键留空表示不设置。</p>
+        </div>
+        <div class="advanced-grid shortcut-grid">
+          <label>
+            <span data-i18n="shortcuts.talk">按住说话</span>
+            <input id="shortcut-talk" type="text" autocomplete="off" spellcheck="false" />
+          </label>
+          <label>
+            <span data-i18n="shortcuts.stop">立即停止（可选）</span>
+            <input id="shortcut-stop" type="text" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder:shortcuts.optional" placeholder="留空表示不设置" />
+          </label>
+          <label>
+            <span data-i18n="shortcuts.open">打开任务框（可选）</span>
+            <input id="shortcut-open" type="text" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder:shortcuts.optional" placeholder="留空表示不设置" />
+          </label>
+        </div>
+        <div class="actions">
+          <button id="shortcut-save" class="primary" data-i18n="shortcuts.save">保存快捷键</button>
+          <button id="shortcut-reset" data-i18n="shortcuts.reset">恢复默认</button>
+        </div>
+        <p class="muted" data-i18n="shortcuts.esc">Esc Esc 始终立即停止任务、Live、朗读和待确认操作，不能关闭。</p>
+        <p id="shortcut-result" class="result" aria-live="polite" hidden></p>
+      </section>
+
       <footer>
         <span data-i18n="footer.tagline">Freefall · 清楚授权，随时停止，历史自动脱敏</span>
         <button id="quit" class="ghost" data-i18n="footer.quit">退出 Freefall</button>
@@ -562,6 +1048,74 @@
     </main>
     </div>
     <div id="nav-tooltip" class="nav-tooltip" role="tooltip" hidden></div>
+    <div id="onboarding" class="onboarding-backdrop" role="dialog" aria-modal="true" aria-labelledby="onboarding-title" hidden>
+      <section class="onboarding-card">
+        <header class="onboarding-header">
+          <div>
+            <p class="eyebrow" data-i18n="onboarding.eyebrow">首次设置</p>
+            <h2 id="onboarding-title" data-i18n="onboarding.title">先弄清授权和本机能力</h2>
+            <p id="onboarding-step-label" class="muted"></p>
+          </div>
+          <button id="onboarding-close" class="ghost" data-i18n="onboarding.close" data-i18n-attr="aria-label:onboarding.close" hidden>关闭</button>
+        </header>
+        <div id="onboarding-progress" class="onboarding-progress" aria-hidden="true"></div>
+
+        <section class="onboarding-panel" data-onboarding-step="welcome">
+          <h3 data-i18n="onboarding.welcome.title">Freefall 先确认，再行动</h3>
+          <p class="copy" data-i18n="onboarding.welcome.body">完成分享和本机能力检查后即可进入主页。每一步都会保存，关闭后可以继续。模型和语音可以随后在对应页面修改。</p>
+        </section>
+
+        <section class="onboarding-panel" data-onboarding-step="share" hidden>
+          <h3 data-i18n="onboarding.share.title">确认谁能接收数据</h3>
+          <p class="copy" data-i18n="onboarding.share.body">开始会话前，请核对当前配置中的任务、屏幕和麦克风接收方。之后更换模型或启用新的 Live 提供方时，Freefall 会再次要求确认。</p>
+          <div class="disclosure">
+            <strong data-i18n="disclosure.title">当前配置的数据接收方</strong>
+            <ul id="onboarding-recipients"></ul>
+            <p id="onboarding-disclosure-status" class="muted"></p>
+          </div>
+          <div class="actions onboarding-inline-actions">
+            <button id="onboarding-consent-allow" class="primary" data-i18n="onboarding.share.allow">允许这些接收方并继续</button>
+            <button id="onboarding-consent-deny" data-i18n="onboarding.share.deny">暂不允许</button>
+          </div>
+          <p id="onboarding-consent-status" class="result"></p>
+        </section>
+
+        <section class="onboarding-panel" data-onboarding-step="permissions" hidden>
+          <h3 data-i18n="onboarding.permissions.title">检查这台 Windows 电脑的能力</h3>
+          <p class="copy" data-i18n="onboarding.permissions.body">系统托盘、WebView2、原生浮层和全局快捷键必须可用，才能继续。重新检查不需要重启应用。</p>
+          <div class="capability-grid">
+            <article><strong data-i18n="onboarding.permissions.tray">系统托盘</strong><span id="onboarding-tray" class="phase"></span></article>
+            <article><strong>WebView2</strong><span id="onboarding-webview" class="phase"></span></article>
+            <article><strong data-i18n="onboarding.permissions.overlay">屏幕标注浮层</strong><span id="onboarding-overlay" class="phase"></span></article>
+            <article><strong data-i18n="onboarding.permissions.shortcuts">全局快捷键</strong><span id="onboarding-shortcuts" class="phase"></span></article>
+          </div>
+          <p class="copy" data-i18n="onboarding.permissions.runtime">屏幕捕获、声音和桌面交互用于后续任务。它们有问题时会显示原因和修复方式，不影响只使用文本和界面设置。</p>
+          <div id="onboarding-capability-list" class="capability-list"></div>
+          <div class="actions">
+            <button id="onboarding-recheck" data-i18n="onboarding.permissions.recheck">重新检查</button>
+          </div>
+          <p id="onboarding-permission-gate" class="result"></p>
+        </section>
+
+        <section class="onboarding-panel" data-onboarding-step="voice" hidden>
+          <h3 data-i18n="onboarding.voice.title">语音是可选项</h3>
+          <p class="copy" data-i18n="onboarding.voice.body">按住说话快捷键会全局生效；回答朗读默认关闭，可以在“回复语音”页选择本机语音或 OpenAI。</p>
+          <p class="notice"><span data-i18n="onboarding.voice.talk">当前按住说话快捷键：</span><strong id="onboarding-talk-shortcut">ctrl+shift+space</strong></p>
+        </section>
+
+        <section class="onboarding-panel" data-onboarding-step="practice" hidden>
+          <h3 data-i18n="onboarding.practice.title">准备开始第一个任务</h3>
+          <p class="copy" data-i18n="onboarding.practice.body">完成后会回到主页并聚焦任务输入框。你可以先审阅模型服务，再输入任务或按住说话。</p>
+          <p class="notice" data-i18n="onboarding.practice.notice">首次任务不会自动执行 Drive 键鼠控制；操控仍需单独授权。</p>
+        </section>
+
+        <footer class="onboarding-actions">
+          <button id="onboarding-back" data-i18n="onboarding.back">上一步</button>
+          <button id="onboarding-next" class="primary" data-i18n="onboarding.next">下一步</button>
+          <button id="onboarding-finish" class="primary" data-i18n="onboarding.finish" hidden>完成设置</button>
+        </footer>
+      </section>
+    </div>
     <script src="i18n-catalog.js"></script>
     <script src="i18n.js"></script>
     <script src="live-provider-settings.js"></script>
