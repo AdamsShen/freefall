@@ -55,3 +55,27 @@ pub(crate) fn chatgpt_cancel(state: State<'_, AppState>) {
     state.chatgpt_sign_in.cancel_all();
 }
 
+#[tauri::command]
+pub(crate) async fn ollama_status(app: AppHandle) -> Result<ollama_lifecycle::LifecycleStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().ollama.status())
+        .await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn ollama_start(app: AppHandle) -> Result<ollama_lifecycle::LifecycleStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().ollama.start())
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn ollama_pull(app: AppHandle, model: String) -> Result<ollama_lifecycle::LifecycleStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().ollama.pull_vision(&model))
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn ollama_cancel(app: AppHandle) -> Result<ollama_lifecycle::LifecycleStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().ollama.cancel())
+        .await.map_err(|error| error.to_string())
+}
+

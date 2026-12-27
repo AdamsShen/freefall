@@ -134,6 +134,7 @@ struct AppState {
     onboarding: Arc<onboarding::OnboardingStore>,
     pointer_tolerance: Arc<pointer_tolerance::PointerToleranceStore>,
     chatgpt_sign_in: Arc<chatgpt_plan::ChatGptSignIn>,
+    ollama: Arc<ollama_lifecycle::OllamaLifecycle>,
     last_connection: Arc<Mutex<Option<ConnectionSettings>>>,
     orb_position: compact_orb::PositionStore,
 }
@@ -2854,6 +2855,10 @@ fn main() {
             parity_integration::chatgpt_status,
             parity_integration::chatgpt_login,
             parity_integration::chatgpt_cancel,
+            parity_integration::ollama_status,
+            parity_integration::ollama_start,
+            parity_integration::ollama_pull,
+            parity_integration::ollama_cancel,
             get_snapshot,
             privacy_capture_policy,
             shortcut_settings_get,
@@ -3014,6 +3019,7 @@ fn main() {
                     pointer_tolerance::PointerToleranceStore::default_path(),
                 )),
                 chatgpt_sign_in: Arc::new(chatgpt_plan::ChatGptSignIn::new()),
+                ollama: Arc::new(ollama_lifecycle::OllamaLifecycle::new(parity_integration::python_runtime())),
                 last_connection: Arc::new(Mutex::new(None)),
                 orb_position: compact_orb::PositionStore::new(compact_orb::PositionStore::default_path()),
             };
@@ -3179,6 +3185,8 @@ fn main() {
             let _ = exit_session.shutdown();
             state.brain.stop();
             state.chatgpt_sign_in.cancel_all();
+            state.ollama.cancel();
+            state.ollama.stop();
             let _ = exit_controller.shutdown();
         }
     });

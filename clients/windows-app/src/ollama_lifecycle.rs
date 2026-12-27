@@ -1,9 +1,10 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -62,14 +63,12 @@ struct Inner {
 }
 
 pub struct OllamaLifecycle {
-    runtime: Option<PythonRuntime>,
     inner: Arc<Mutex<Inner>>,
 }
 
 impl OllamaLifecycle {
-    pub fn new(runtime: Option<PythonRuntime>) -> Self {
+    pub fn new(_runtime: Option<PythonRuntime>) -> Self {
         Self {
-            runtime,
             inner: Arc::new(Mutex::new(Inner {
                 owned: None,
                 job: None,
@@ -79,15 +78,21 @@ impl OllamaLifecycle {
     }
 
     pub fn status(&self) -> LifecycleStatus {
-        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let (owned, busy, error) = {
+            let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            (
+                inner.owned.is_some(),
+                inner.job.as_ref().map(|job| job.model.clone()),
+                inner.error,
+            )
+        };
         let discovery = discover_ollama();
-        let owned = inner.owned.is_some();
         LifecycleStatus {
             available: discovery.available,
             started_by_app: owned,
             running: discovery.available,
-            busy: inner.job.as_ref().map(|job| job.model.clone()),
-            error: inner.error,
+            busy,
+            error,
             discovery,
         }
     }
@@ -122,16 +127,19 @@ impl OllamaLifecycle {
                     && let Ok(None) = previous.try_wait()
                 {
                     let _ = previous.kill();
+                    let _ = previous.wait();
                 }
                 let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
                 inner.owned = Some(child);
                 inner.error = None;
+                drop(inner);
                 return Ok(self.status());
             }
             thread::sleep(Duration::from_millis(250));
         }
         let mut child = child;
         let _ = child.kill();
+        let _ = child.wait();
         self.set_error(LifecycleErrorKind::Timeout);
         Err("Ollama did not become ready on 127.0.0.1:11434 in time".into())
     }
@@ -145,20 +153,11 @@ impl OllamaLifecycle {
         if existing.vision_models.iter().any(|name| name == model) {
             return Ok(self.status());
         }
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if inner.job.is_some() {
-                return Err("an Ollama model download is already in progress".into());
-            }
-        }
-        let runtime = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| "the bundled Python runtime is unavailable".to_string())?;
-        let mut command = hidden_command(&runtime.executable);
+        let executable = ollama_executable()
+            .ok_or_else(|| "Ollama could not download a model: no trusted executable was found".to_string())?;
+        let mut command = hidden_command(&executable);
         command
-            .args(["-B", "-m", "freefall.cli", "ollama-model", "pull", model])
-            .current_dir(&runtime.root)
+            .args(["pull", model])
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
@@ -171,59 +170,46 @@ impl OllamaLifecycle {
         {
             command.env_remove(name);
         }
+        // Reserve the job under the same lock as spawning and publishing it:
+        // two concurrent requests must never launch two downloads.
+        let mut job_guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if job_guard.job.is_some() {
+            return Err("an Ollama model download is already in progress".into());
+        }
         let mut child = command
             .spawn()
             .map_err(|error| format!("could not start Ollama model pull: {error}"))?;
-        let stdout = child.stdout.take().ok_or_else(|| "Ollama model pull has no output".to_string())?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Ollama model pull has no output".into());
+        };
         let child = Arc::new(Mutex::new(child));
         let cancelled = Arc::new(AtomicBool::new(false));
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            inner.job = Some(Job {
-                model: model.to_string(),
-                child: Arc::clone(&child),
-                cancelled: Arc::clone(&cancelled),
-            });
-            inner.error = None;
-        }
+        job_guard.job = Some(Job {
+            model: model.to_string(),
+            child: Arc::clone(&child),
+            cancelled: Arc::clone(&cancelled),
+        });
+        job_guard.error = None;
+        drop(job_guard);
         let inner = Arc::clone(&self.inner);
-        let worker_model = model.to_string();
-        let started = Instant::now();
-        thread::Builder::new()
+        let worker_child = Arc::clone(&child);
+        let worker = thread::Builder::new()
             .name("freefall-ollama-pull".into())
             .spawn(move || {
-                let mut outcome = Ok(());
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else {
-                        outcome = Err(());
-                        break;
-                    };
-                    if line.len() > MAX_OUTPUT_LINE || line.to_ascii_lowercase().contains("error") {
-                        outcome = Err(());
-                        break;
-                    }
-                    if cancelled.load(Ordering::SeqCst) || started.elapsed() > pull_timeout() {
-                        outcome = Err(());
-                        break;
-                    }
-                }
-                let status = child
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .wait();
-                let was_cancelled = cancelled.load(Ordering::SeqCst);
+                let outcome = monitor_pull(worker_child, stdout, cancelled, pull_timeout());
                 let mut inner = inner.lock().unwrap_or_else(|error| error.into_inner());
                 inner.job = None;
-                inner.error = if was_cancelled {
-                    Some(LifecycleErrorKind::Cancelled)
-                } else if outcome.is_err() || !status.is_ok_and(|status| status.success()) {
-                    Some(LifecycleErrorKind::PullFailed)
-                } else {
-                    None
-                };
-                let _ = worker_model;
-            })
-            .map_err(|error| format!("could not monitor Ollama model pull: {error}"))?;
+                inner.error = outcome.err();
+            });
+        if let Err(error) = worker {
+            kill_and_reap(&child);
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            inner.job = None;
+            inner.error = Some(LifecycleErrorKind::PullFailed);
+            return Err(format!("could not monitor Ollama model pull: {error}"));
+        }
         Ok(self.status())
     }
 
@@ -255,6 +241,84 @@ impl OllamaLifecycle {
     }
 }
 
+fn monitor_pull(
+    child: Arc<Mutex<Child>>,
+    stdout: ChildStdout,
+    cancelled: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<(), LifecycleErrorKind> {
+    let started = Instant::now();
+    // Reading a pipe can block indefinitely even when the process produces no
+    // output. Keep it separate from deadline/cancellation and never hold the
+    // Child mutex while waiting for the process to exit.
+    let (send, receive) = mpsc::channel();
+    let reader = thread::Builder::new()
+        .name("freefall-ollama-output".into())
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = Vec::new();
+                match (&mut reader)
+                    .take((MAX_OUTPUT_LINE + 1) as u64)
+                    .read_until(b'\n', &mut line)
+                {
+                    Ok(0) => {
+                        let _ = send.send(true);
+                        return;
+                    }
+                    Ok(_)
+                        if line.len() <= MAX_OUTPUT_LINE
+                            && !String::from_utf8_lossy(&line).to_ascii_lowercase().contains("error") => {}
+                    _ => {
+                        let _ = send.send(false);
+                        return;
+                    }
+                }
+            }
+        });
+    if reader.is_err() {
+        kill_and_reap(&child);
+        return Err(LifecycleErrorKind::PullFailed);
+    }
+    let mut output_ok = None;
+    loop {
+        let failure = if cancelled.load(Ordering::SeqCst) {
+            Some(LifecycleErrorKind::Cancelled)
+        } else if started.elapsed() >= timeout {
+            Some(LifecycleErrorKind::Timeout)
+        } else {
+            if output_ok.is_none() {
+                output_ok = match receive.try_recv() {
+                    Ok(ok) => Some(ok),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(false),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                };
+            }
+            let status = child.lock().unwrap_or_else(|error| error.into_inner()).try_wait();
+            match status {
+                Err(_) => Some(LifecycleErrorKind::PullFailed),
+                Ok(_) if output_ok == Some(false) => Some(LifecycleErrorKind::PullFailed),
+                Ok(Some(status)) if !status.success() => Some(LifecycleErrorKind::PullFailed),
+                Ok(Some(_)) if output_ok == Some(true) => return Ok(()),
+                _ => None,
+            }
+        };
+        if let Some(error) = failure {
+            kill_and_reap(&child);
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn kill_and_reap(child: &Mutex<Child>) {
+    let mut child = child.lock().unwrap_or_else(|error| error.into_inner());
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 impl Drop for OllamaLifecycle {
     fn drop(&mut self) {
         self.cancel();
@@ -278,10 +342,7 @@ pub fn validated_model(model: &str) -> Option<&str> {
 
 fn ollama_executable() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    let candidate = local
-        .join("Programs")
-        .join("Ollama")
-        .join("ollama.exe");
+    let candidate = local.join("Programs").join("Ollama").join("ollama.exe");
     let canonical = fs::canonicalize(&candidate).ok()?;
     trusted_ollama_executable(&canonical).then_some(canonical)
 }
@@ -312,6 +373,65 @@ mod tests {
     use super::*;
     use std::net::TcpStream;
 
+    // Run a real, short-lived child without depending on Ollama, Python, or a
+    // shell. This is never part of the default test run.
+    #[test]
+    #[ignore]
+    fn pull_process_fixture() {
+        if std::env::var("FREEFALL_OLLAMA_TEST_CHILD").as_deref() == Ok("error") {
+            println!("error download failed");
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+
+    fn pull_child(mode: &str) -> (Arc<Mutex<Child>>, ChildStdout) {
+        let mut child = hidden_command(&std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "ollama_lifecycle::tests::pull_process_fixture",
+                "--nocapture",
+            ])
+            .env("FREEFALL_OLLAMA_TEST_CHILD", mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        (Arc::new(Mutex::new(child)), stdout)
+    }
+
+    #[test]
+    fn a_silent_pull_times_out_and_reaps_the_real_child() {
+        let (child, stdout) = pull_child("silent");
+        let started = Instant::now();
+        let outcome = monitor_pull(
+            Arc::clone(&child),
+            stdout,
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_millis(100),
+        );
+        assert_eq!(outcome, Err(LifecycleErrorKind::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(child.lock().unwrap().try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn an_error_line_does_not_wait_for_the_child_to_exit() {
+        let (child, stdout) = pull_child("error");
+        let started = Instant::now();
+        let outcome = monitor_pull(
+            Arc::clone(&child),
+            stdout,
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(5),
+        );
+        assert_eq!(outcome, Err(LifecycleErrorKind::PullFailed));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(child.lock().unwrap().try_wait().unwrap().is_some());
+    }
+
     #[test]
     fn model_names_are_bounded_and_path_safe() {
         assert_eq!(validated_model("qwen3-vl:4b-instruct"), Some("qwen3-vl:4b-instruct"));
@@ -331,9 +451,7 @@ mod tests {
     #[test]
     fn start_refuses_when_no_trusted_executable_exists() {
         let lifecycle = OllamaLifecycle::new(None);
-        if TcpStream::connect_timeout(&OLLAMA_ENDPOINT, CONNECT_TIMEOUT).is_err()
-            && ollama_executable().is_none()
-        {
+        if TcpStream::connect_timeout(&OLLAMA_ENDPOINT, CONNECT_TIMEOUT).is_err() && ollama_executable().is_none() {
             assert!(lifecycle.start().is_err());
         }
     }

@@ -103,6 +103,11 @@ const buttons = {
   safetyCountdown: byId("safety-countdown"),
   safetySave: byId("safety-save"),
   safetyPointerTolerance: byId("safety-pointer-tolerance"),
+  ollamaLifecycle: byId("planning-ollama-lifecycle"),
+  ollamaVisionModel: byId("planning-ollama-vision-model"),
+  ollamaStart: byId("planning-ollama-start"),
+  ollamaPull: byId("planning-ollama-pull"),
+  ollamaCancel: byId("planning-ollama-cancel"),
   chatGptRow: byId("planning-chatgpt-row"),
   chatGptState: byId("planning-chatgpt-state"),
   chatGptCheck: byId("planning-chatgpt-check"),
@@ -266,6 +271,8 @@ let safetyDraft = { confirmRisky: true, countdownS: 3 };
 let safetyNotice = null;
 let pointerTolerance = "standard";
 let pointerToleranceLoaded = false;
+let ollamaStatus = null;
+let ollamaNotice = null;
 let chatGptStatus = null;
 let chatGptNotice = null;
 let contentSettingsLoaded = false;
@@ -1476,6 +1483,7 @@ function renderPlanningModel(syncDraft = false) {
 
   const result = byId("planning-model-result");
   result.className = "result";
+  renderOllamaLifecycle();
   renderChatGptPlan();
   result.hidden = !planningModelNotice;
   if (planningModelNotice) {
@@ -2298,6 +2306,98 @@ async function savePointerTolerance() {
   } finally {
     finishBusy();
     renderSafetySettings();
+  }
+}
+
+function renderOllamaLifecycle() {
+  const select = buttons.ollamaLifecycle;
+  if (!select) return;
+  const running = Boolean(ollamaStatus?.running);
+  select.value = running ? "running" : "stopped";
+  select.disabled = busy;
+  if (buttons.ollamaVisionModel && !buttons.ollamaVisionModel.value) {
+    const recommended =
+      planningReadiness?.recommendedLocalModel ??
+      ollamaStatus?.discovery?.visionModels?.[0] ??
+      "";
+    buttons.ollamaVisionModel.value = recommended;
+  }
+  buttons.ollamaStart.disabled = busy || running;
+  buttons.ollamaPull.disabled = busy || !buttons.ollamaVisionModel.value.trim();
+  buttons.ollamaCancel.disabled = busy;
+  renderContentNotice(byId("planning-ollama-result"), ollamaNotice);
+}
+
+async function refreshOllamaStatus() {
+  try {
+    ollamaStatus = await invoke("ollama_status");
+  } catch (error) {
+    ollamaStatus = null;
+    ollamaNotice = {
+      tone: "bad",
+      key: "planningModel.ollama.unavailable",
+      values: { error: String(error) },
+    };
+  }
+  renderOllamaLifecycle();
+}
+
+async function startOllama() {
+  busy = true;
+  ollamaNotice = null;
+  renderOllamaLifecycle();
+  try {
+    ollamaStatus = await invoke("ollama_start");
+    ollamaNotice = { tone: "ok", key: "planningModel.ollama.started" };
+  } catch (error) {
+    ollamaNotice = {
+      tone: "bad",
+      key: "planningModel.ollama.failed",
+      values: { error: String(error) },
+    };
+  } finally {
+    finishBusy();
+    renderOllamaLifecycle();
+    await refreshPlanningReadiness();
+  }
+}
+
+async function pullOllamaVisionModel() {
+  const model = buttons.ollamaVisionModel?.value.trim();
+  if (!model) return;
+  busy = true;
+  ollamaNotice = null;
+  renderOllamaLifecycle();
+  try {
+    ollamaStatus = await invoke("ollama_pull", { model });
+    ollamaNotice = { tone: "ok", key: "planningModel.ollama.pulled", values: { model } };
+  } catch (error) {
+    ollamaNotice = {
+      tone: "bad",
+      key: "planningModel.ollama.failed",
+      values: { error: String(error) },
+    };
+  } finally {
+    finishBusy();
+    renderOllamaLifecycle();
+  }
+}
+
+async function cancelOllamaPull() {
+  busy = true;
+  renderOllamaLifecycle();
+  try {
+    ollamaStatus = await invoke("ollama_cancel");
+    ollamaNotice = { tone: "ok", key: "planningModel.ollama.cancelled" };
+  } catch (error) {
+    ollamaNotice = {
+      tone: "bad",
+      key: "planningModel.ollama.failed",
+      values: { error: String(error) },
+    };
+  } finally {
+    finishBusy();
+    renderOllamaLifecycle();
   }
 }
 
@@ -3441,6 +3541,9 @@ buttons.brainRestart.addEventListener("click", restartLocalBrain);
 buttons.startupRegistrationEnabled.addEventListener("change", saveStartupRegistration);
 buttons.safetySave.addEventListener("click", saveSafetySettings);
 buttons.safetyPointerTolerance?.addEventListener("change", savePointerTolerance);
+buttons.ollamaStart?.addEventListener("click", startOllama);
+buttons.ollamaPull?.addEventListener("click", pullOllamaVisionModel);
+buttons.ollamaCancel?.addEventListener("click", cancelOllamaPull);
 buttons.chatGptCheck?.addEventListener("click", refreshChatGptStatus);
 buttons.chatGptLogin?.addEventListener("click", startChatGptSignIn);
 buttons.chatGptCancel?.addEventListener("click", cancelChatGptSignIn);
@@ -4689,6 +4792,7 @@ async function start() {
   await refreshPlanningModelSettings(true);
   await refreshPlanningReadiness();
   await refreshPointerTolerance();
+  await refreshOllamaStatus();
   await refreshChatGptStatus();
   await refreshLiveProviderSettings();
   await refreshSttSettings();

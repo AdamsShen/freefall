@@ -651,6 +651,25 @@
           </div>
         </div>
 
+        <div class="advanced-grid model-service-grid">
+          <label>
+            <span data-i18n="planningModel.ollama.lifecycle">本机 Ollama</span>
+            <select id="planning-ollama-lifecycle">
+              <option value="stopped" data-i18n="planningModel.ollama.stopped">未运行</option>
+              <option value="running" data-i18n="planningModel.ollama.running">已运行</option>
+            </select>
+          </label>
+          <label>
+            <span data-i18n="planningModel.ollama.visionModel">视觉模型</span>
+            <input id="planning-ollama-vision-model" type="text" maxlength="128" spellcheck="false" autocomplete="off" />
+          </label>
+        </div>
+        <div class="actions">
+          <button id="planning-ollama-start" data-i18n="planningModel.ollama.start">启动本机 Ollama</button>
+          <button id="planning-ollama-pull" data-i18n="planningModel.ollama.pull">下载视觉模型</button>
+          <button id="planning-ollama-cancel" data-i18n="planningModel.ollama.cancel">取消下载</button>
+        </div>
+        <p id="planning-ollama-result" class="result" aria-live="polite" hidden></p>
 
         <div class="live-key-row" id="planning-chatgpt-row" hidden>
           <div class="live-key-heading">
