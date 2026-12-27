@@ -68,6 +68,7 @@ mod onboarding;
 #[cfg(windows)]
 mod overlay_native;
 mod permissions_store;
+mod parity_integration;
 mod pointer_tolerance;
 mod privacy_policy;
 mod provider_health;
@@ -131,6 +132,7 @@ struct AppState {
     local_stt: Arc<LocalSpeechManager>,
     shortcuts: Arc<shortcuts::ShortcutStore>,
     onboarding: Arc<onboarding::OnboardingStore>,
+    pointer_tolerance: Arc<pointer_tolerance::PointerToleranceStore>,
     last_connection: Arc<Mutex<Option<ConnectionSettings>>>,
     orb_position: compact_orb::PositionStore,
 }
@@ -2830,6 +2832,8 @@ fn main() {
     });
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            parity_integration::pointer_tolerance_get,
+            parity_integration::pointer_tolerance_set,
             get_snapshot,
             privacy_capture_policy,
             shortcut_settings_get,
@@ -2985,6 +2989,9 @@ fn main() {
                 shortcuts: Arc::new(shortcuts::ShortcutStore::load(shortcuts::ShortcutStore::default_path())),
                 onboarding: Arc::new(onboarding::OnboardingStore::load(
                     onboarding::OnboardingStore::default_path(),
+                )),
+                pointer_tolerance: Arc::new(pointer_tolerance::PointerToleranceStore::load(
+                    pointer_tolerance::PointerToleranceStore::default_path(),
                 )),
                 last_connection: Arc::new(Mutex::new(None)),
                 orb_position: compact_orb::PositionStore::new(compact_orb::PositionStore::default_path()),

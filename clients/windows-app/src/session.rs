@@ -58,6 +58,9 @@ enum SessionCommand {
     SetConfirmCountdown {
         seconds: u8,
     },
+    SetPointerTolerance {
+        value: freefall_client_core::safety::PointerTolerance,
+    },
     LessonPrevious,
     LessonNext,
     Stop,
@@ -173,6 +176,12 @@ impl SessionClient {
 
     pub fn set_confirm_countdown(&self, seconds: u8) -> Result<(), String> {
         self.send(SessionCommand::SetConfirmCountdown { seconds })
+    }
+
+    pub fn set_pointer_tolerance(&self, value: &str) -> Result<(), String> {
+        self.send(SessionCommand::SetPointerTolerance {
+            value: freefall_client_core::safety::PointerTolerance::parse(value),
+        })
     }
 
     pub fn lesson_previous(&self) -> Result<(), String> {
@@ -558,6 +567,11 @@ fn run(
                     host.set_confirm_countdown(f64::from(seconds));
                 }
             }
+            Ok(SessionCommand::SetPointerTolerance { value }) => {
+                if let Some(host) = worker.host.as_mut() {
+                    host.set_pointer_tolerance(value);
+                }
+            }
             Ok(SessionCommand::LessonPrevious) => worker.move_lesson(-1),
             Ok(SessionCommand::LessonNext) => worker.move_lesson(1),
             Ok(SessionCommand::Stop) => {
@@ -729,6 +743,11 @@ impl Worker {
         let display = win::probe::display_under_pointer(&backends.capture.displays());
         let mut options = HostOptions::new(freefall_windows::CLIENT_NAME, url);
         options.mode = mode;
+        options.pointer_tolerance = freefall_client_core::safety::PointerTolerance::parse(
+            crate::pointer_tolerance::PointerToleranceStore::load(
+                crate::pointer_tolerance::PointerToleranceStore::default_path(),
+            ).current().as_str(),
+        );
         options.owner_token = owner_token;
         options.private = private;
         options.target = target;

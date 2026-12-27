@@ -98,6 +98,7 @@ pub struct HostOptions {
     pub confirmations: bool,
     /// Client-side cap before an unanswered confirmation is denied.
     pub confirm_countdown: f64,
+    pub pointer_tolerance: crate::safety::PointerTolerance,
 }
 
 impl HostOptions {
@@ -118,6 +119,7 @@ impl HostOptions {
             app_notes: true,
             confirmations: true,
             confirm_countdown: 3.0,
+            pointer_tolerance: crate::safety::PointerTolerance::Standard,
         }
     }
 }
@@ -165,6 +167,7 @@ impl<T: Transport> Host<T> {
         cfg.app_notes = options.app_notes;
         cfg.confirmations = options.confirmations;
         cfg.confirm_countdown = options.confirm_countdown.clamp(1.0, 10.0);
+        cfg.pointer_tolerance = options.pointer_tolerance;
         cfg.confirm = if options.ask_confirm {
             ConfirmPolicy::Ask
         } else {
@@ -253,6 +256,11 @@ impl<T: Transport> Host<T> {
         self.client
             .pending_confirm()
             .map(|confirmation| confirmation.confirm_id.as_str())
+    }
+
+    pub fn set_pointer_tolerance(&mut self, tolerance: crate::safety::PointerTolerance) {
+        self.options.pointer_tolerance = tolerance;
+        self.client.set_pointer_tolerance(tolerance);
     }
 
     fn submit_inner(&mut self, text: &str, replay: bool) -> Result<Vec<HostEvent>, String> {

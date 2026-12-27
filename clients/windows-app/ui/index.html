@@ -986,7 +986,15 @@
           <input id="safety-countdown" type="number" min="1" max="10" step="1" inputmode="numeric" />
         </label>
         <button id="safety-save" class="primary" data-i18n="safety.save">保存安全设置</button>
-        <p class="muted" data-i18n="safety.notes">等待时间会立即作用于当前会话。普通风险确认开关在下一次连接会话时生效。Windows 当前没有与 Mac 指针容差等价的可配置项；确认和停止仍按实际命令坐标执行。</p>
+        <label class="language-setting">
+          <span data-i18n="safety.pointerTolerance">指针容差（何时把鼠标移动算作你接管）</span>
+          <select id="safety-pointer-tolerance">
+            <option value="sensitive" data-i18n="safety.pointerTolerance.sensitive">灵敏</option>
+            <option value="standard" data-i18n="safety.pointerTolerance.standard">标准</option>
+            <option value="assistive" data-i18n="safety.pointerTolerance.assistive">辅助</option>
+          </select>
+        </label>
+        <p class="muted" data-i18n="safety.notes">等待时间会立即作用于当前会话。普通风险确认开关在下一次连接会话时生效。指针容差与 Mac 一致：灵敏在两次移动后接管，标准需要三次，辅助忽略漂移只认有意移动；后台模式始终使用标准。</p>
         <p id="safety-result" class="result" aria-live="polite" hidden></p>
       </section>
 

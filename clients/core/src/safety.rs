@@ -60,6 +60,8 @@ pub enum UserEventKind {
     MouseDown,
     MouseUp,
     MouseMove,
+    /// Global physical pixel coordinates from the native pointer hook.
+    MouseMoveAt { x: i32, y: i32 },
     Scroll,
 }
 
@@ -85,10 +87,32 @@ pub enum Decision {
 /// the user as "Guide mode never acts" and not as a protocol error.
 pub const GUIDE_REFUSAL: &str = "guide_mode: Guide never acts; point, circle or say instead";
 
+/// Same motion thresholds as the Mac InputArbiter; clicks/keys/Stop stay immediate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerTolerance {
+    Sensitive,
+    #[default]
+    Standard,
+    Assistive,
+}
+impl PointerTolerance {
+    pub fn parse(value: &str) -> Self {
+        match value { "sensitive" => Self::Sensitive, "assistive" => Self::Assistive, _ => Self::Standard }
+    }
+    fn thresholds(self) -> (usize, f64, f64) {
+        match self {
+            Self::Sensitive => (2, 0.25, 0.0),
+            Self::Standard => (3, 0.25, 0.0),
+            Self::Assistive => (3, 0.5, 48.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InputArbiter {
     pub kill: KillSwitch,
-    moves: Vec<f64>,
+    moves: Vec<(f64, Option<(i32, i32)>)>,
+    tolerance: PointerTolerance,
 }
 
 impl InputArbiter {
@@ -96,7 +120,12 @@ impl InputArbiter {
         InputArbiter {
             kill: KillSwitch::new(),
             moves: Vec::new(),
+            tolerance: PointerTolerance::Standard,
         }
+    }
+    pub fn set_pointer_tolerance(&mut self, tolerance: PointerTolerance) {
+        if self.tolerance != tolerance { self.moves.clear(); }
+        self.tolerance = tolerance;
     }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
         if e.tag == EVENT_TAG {
@@ -117,14 +146,17 @@ impl InputArbiter {
         }
         match e.kind {
             UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
-            UserEventKind::MouseMove => {
-                self.moves.retain(|t| e.t - t <= 0.25);
-                self.moves.push(e.t);
-                if self.moves.len() >= 3 {
-                    Decision::Interrupt
-                } else {
-                    Decision::Ignore
+            UserEventKind::MouseMove | UserEventKind::MouseMoveAt { .. } => {
+                let (threshold, window, min_travel) = self.tolerance.thresholds();
+                let point = match e.kind { UserEventKind::MouseMoveAt { x, y } => Some((x, y)), _ => None };
+                self.moves.retain(|(t, _)| e.t - t <= window && e.t >= *t);
+                self.moves.push((e.t, point));
+                if self.moves.len() < threshold { return Decision::Ignore; }
+                if min_travel > 0.0 && let (Some((_, Some((ax, ay)))), Some((bx, by))) = (self.moves.first(), point) {
+                    let travel = (f64::from(bx) - f64::from(*ax)).hypot(f64::from(by) - f64::from(*ay));
+                    if travel < min_travel { return Decision::Ignore; }
                 }
+                Decision::Interrupt
             }
             UserEventKind::KeyUp | UserEventKind::MouseUp => Decision::Ignore,
         }
@@ -235,5 +267,28 @@ mod tests {
         );
         assert!(check_mode(Mode::Guide, Some(Mode::Guide), true, true).is_err());
         assert_eq!(ConfirmPolicy::default(), ConfirmPolicy::Deny);
+    }
+
+    #[test]
+    fn pointer_tolerances_match_mac_motion_and_keep_unknown_coordinates_fail_safe() {
+        let motion = |t, x| UserEvent { kind: UserEventKind::MouseMoveAt { x, y: 0 }, tag: 0, t };
+        let mut arbiter = InputArbiter::new();
+        arbiter.set_pointer_tolerance(PointerTolerance::Sensitive);
+        assert_eq!(arbiter.observe(motion(0.0, 0), true), Decision::Ignore);
+        assert_eq!(arbiter.observe(motion(0.1, 1), true), Decision::Interrupt);
+        arbiter.set_pointer_tolerance(PointerTolerance::Assistive);
+        assert_eq!(arbiter.observe(motion(1.0, 0), true), Decision::Ignore);
+        assert_eq!(arbiter.observe(motion(1.1, 5), true), Decision::Ignore);
+        assert_eq!(arbiter.observe(motion(1.2, 10), true), Decision::Ignore);
+        assert_eq!(arbiter.observe(motion(1.3, 48), true), Decision::Interrupt);
+        // Changing settings clears old movement. Missing coordinates cannot suppress takeover.
+        arbiter.set_pointer_tolerance(PointerTolerance::Standard);
+        arbiter.set_pointer_tolerance(PointerTolerance::Assistive);
+        for (i, expected) in [Decision::Ignore, Decision::Ignore, Decision::Interrupt].into_iter().enumerate() {
+            assert_eq!(arbiter.observe(UserEvent { kind: UserEventKind::MouseMove, tag: 0, t: 2.0 + i as f64 * 0.1 }, true), expected);
+        }
+        assert_eq!(arbiter.observe(key(false, 3.0), true), Decision::Interrupt);
+        assert_eq!(arbiter.observe(key(true, 4.0), false), Decision::Ignore);
+        assert_eq!(arbiter.observe(key(true, 4.1), false), Decision::KillAll);
     }
 }

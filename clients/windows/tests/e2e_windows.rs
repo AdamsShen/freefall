@@ -787,7 +787,7 @@ fn drive_returns_control_when_the_user_moves_the_mouse() {
     let seen = monitor.drain();
     assert!(
         seen.iter()
-            .filter(|e| matches!(e.kind, freefall_client_core::safety::UserEventKind::MouseMove))
+            .filter(|e| matches!(e.kind, freefall_client_core::safety::UserEventKind::MouseMove | freefall_client_core::safety::UserEventKind::MouseMoveAt { .. }))
             .count()
             >= 3,
         "the hook did not see the pointer moves: {seen:?}"

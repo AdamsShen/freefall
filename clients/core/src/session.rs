@@ -51,6 +51,7 @@ pub struct ClientConfig {
     pub confirmations: bool,
     /// How long the app waits before denying an unanswered confirmation.
     pub confirm_countdown: f64,
+    pub pointer_tolerance: safety::PointerTolerance,
 }
 
 impl ClientConfig {
@@ -69,6 +70,7 @@ impl ClientConfig {
             app_notes: true,
             confirmations: true,
             confirm_countdown: 3.0,
+            pointer_tolerance: safety::PointerTolerance::Standard,
         }
     }
 }
@@ -997,6 +999,12 @@ impl<T: Transport> Client<T> {
         self.monitor = Some(monitor);
     }
 
+    pub fn set_pointer_tolerance(&mut self, tolerance: safety::PointerTolerance) {
+        self.cfg.pointer_tolerance = tolerance;
+        let effective = if self.cfg.mode == Mode::Background { safety::PointerTolerance::Standard } else { tolerance };
+        self.arbiter.set_pointer_tolerance(effective);
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -1168,6 +1176,7 @@ impl<T: Transport> Client<T> {
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (self.task_active || !self.queue.is_empty() || !self.b.input.held().is_empty());
+        self.set_pointer_tolerance(self.cfg.pointer_tolerance);
         let d = self.arbiter.observe(e, busy);
         if d != Decision::Ignore {
             self.playback.invalidate();

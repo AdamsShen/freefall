@@ -102,6 +102,7 @@ const buttons = {
   safetyConfirmRisky: byId("safety-confirm-risky"),
   safetyCountdown: byId("safety-countdown"),
   safetySave: byId("safety-save"),
+  safetyPointerTolerance: byId("safety-pointer-tolerance"),
   capabilityRecheck: byId("capability-recheck"),
   memoryEnabled: byId("memory-enabled"),
   memoryClear: byId("memory-clear"),
@@ -258,6 +259,8 @@ let capabilityNotice = null;
 let safetySettingsLoaded = false;
 let safetyDraft = { confirmRisky: true, countdownS: 3 };
 let safetyNotice = null;
+let pointerTolerance = "standard";
+let pointerToleranceLoaded = false;
 let contentSettingsLoaded = false;
 let contentSettings = { memoryEnabled: true, appNotesEnabled: true };
 let memoryState = {
@@ -2244,8 +2247,50 @@ function renderSafetySettings() {
   buttons.safetyConfirmRisky.disabled = busy || !safetySettingsLoaded;
   buttons.safetyCountdown.value = String(safetyDraft.countdownS);
   buttons.safetyCountdown.disabled = busy || !safetySettingsLoaded;
+  if (buttons.safetyPointerTolerance) {
+    buttons.safetyPointerTolerance.value = pointerTolerance;
+    buttons.safetyPointerTolerance.disabled = busy || !pointerToleranceLoaded;
+  }
   buttons.safetySave.disabled = busy || !safetySettingsLoaded;
   renderContentNotice(byId("safety-result"), safetyNotice);
+}
+
+async function refreshPointerTolerance() {
+  try {
+    const value = await invoke("pointer_tolerance_get");
+    if (!["sensitive", "standard", "assistive"].includes(value)) {
+      throw new Error("invalid pointer tolerance");
+    }
+    pointerTolerance = value;
+    pointerToleranceLoaded = true;
+  } catch {
+    pointerToleranceLoaded = false;
+  }
+  renderSafetySettings();
+}
+
+async function savePointerTolerance() {
+  const value = buttons.safetyPointerTolerance?.value ?? "standard";
+  busy = true;
+  render(snapshot);
+  try {
+    const saved = await invoke("pointer_tolerance_set", { value });
+    if (!["sensitive", "standard", "assistive"].includes(saved)) {
+      throw new Error("invalid saved pointer tolerance");
+    }
+    pointerTolerance = saved;
+    pointerToleranceLoaded = true;
+    safetyNotice = { tone: "ok", key: "safety.pointerTolerance.saved" };
+  } catch (error) {
+    safetyNotice = {
+      tone: "bad",
+      key: "safety.pointerTolerance.failed",
+      values: { error: String(error) },
+    };
+  } finally {
+    finishBusy();
+    renderSafetySettings();
+  }
 }
 
 async function refreshSafetySettings() {
@@ -3317,6 +3362,7 @@ buttons.brainAutoStart.addEventListener("change", saveBrainAutoStart);
 buttons.brainRestart.addEventListener("click", restartLocalBrain);
 buttons.startupRegistrationEnabled.addEventListener("change", saveStartupRegistration);
 buttons.safetySave.addEventListener("click", saveSafetySettings);
+buttons.safetyPointerTolerance?.addEventListener("change", savePointerTolerance);
 buttons.memoryEnabled.addEventListener("change", saveContentSettings);
 buttons.appNotesEnabled.addEventListener("change", saveContentSettings);
 buttons.memoryClear.addEventListener("click", clearMemory);
@@ -4560,6 +4606,7 @@ async function start() {
   await refreshOnboarding(true);
   await refreshPlanningModelSettings(true);
   await refreshPlanningReadiness();
+  await refreshPointerTolerance();
   await refreshLiveProviderSettings();
   await refreshSttSettings();
   await invoke("poc_report", {
