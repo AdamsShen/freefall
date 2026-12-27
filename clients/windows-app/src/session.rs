@@ -61,6 +61,9 @@ enum SessionCommand {
     LessonPrevious,
     LessonNext,
     Stop,
+    RevokeDrive {
+        reply: SyncSender<()>,
+    },
     Disconnect,
     Shutdown,
 }
@@ -182,6 +185,17 @@ impl SessionClient {
 
     pub fn stop(&self) -> Result<(), String> {
         self.send(SessionCommand::Stop)
+    }
+
+    pub fn revoke_drive(&self) -> Result<(), String> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.commands
+            .send(SessionCommand::RevokeDrive { reply })
+            .map_err(|_| "session queue is unavailable".to_string())?;
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "session did not answer the Drive revocation in time".to_string())?;
+        Ok(())
     }
 
     pub fn disconnect(&self) -> Result<(), String> {
@@ -472,7 +486,8 @@ fn run(
             }
             Ok(SessionCommand::Submit { text }) => {
                 if let Err(error) = worker.submit(&text) {
-                    let _ = worker.controller.session_status(true, Some(error));
+                    let connected = worker.host.is_some();
+                    let _ = worker.controller.session_status(connected, Some(error));
                 }
             }
             Ok(SessionCommand::SubmitReplay { text, reply }) => {
@@ -562,6 +577,10 @@ fn run(
                 }
                 let _ = worker.controller.live_stop();
                 let _ = worker.controller.live_finish_stop();
+            }
+            Ok(SessionCommand::RevokeDrive { reply }) => {
+                worker.revoke_drive();
+                let _ = reply.send(());
             }
             Ok(SessionCommand::Disconnect) => worker.disconnect(),
             Ok(SessionCommand::Shutdown) => {
@@ -723,19 +742,21 @@ impl Worker {
         let safety = self.safety_settings.current();
         options.confirmations = safety.confirm_risky;
         options.confirm_countdown = f64::from(safety.countdown_s);
-        self.overlay_enabled = snapshot.features.rich_overlay;
-        self.private_mode = options.private.is_some();
-        self.mode = mode;
+        let overlay_enabled = snapshot.features.rich_overlay;
+        let private_mode = options.private.is_some();
         self.insert.cancel();
         let _ = self.controller.answer_insert_state(AnswerInsertUi::Idle);
         self.last_password_check = Instant::now();
         crate::overlay_native::clear_password_mask();
         let monitor = Monitor::start()?;
         let (mut host, initial) = Host::connect(options, backends, Box::new(move || monitor.drain()))?;
+        self.overlay_enabled = overlay_enabled;
+        self.private_mode = private_mode;
+        self.mode = mode;
         self.remembered_task_ids.clear();
         self.sync_memory(&mut host);
         self.host = Some(host);
-        let _ = self.controller.session_status(true, None);
+        let _ = self.controller.session_status_with_mode(true, mode.as_str(), None);
         self.forward(initial);
         Ok(())
     }
@@ -751,6 +772,31 @@ impl Worker {
     }
 
     fn disconnect(&mut self) {
+        self.disconnect_inner(false);
+    }
+
+    fn drive_active(&self) -> bool {
+        self.mode == Mode::Drive || self.host.as_ref().is_some_and(|host| host.mode() == Mode::Drive)
+    }
+
+    fn revoke_drive(&mut self) {
+        if !self.drive_active() {
+            return;
+        }
+        if self.insert.is_pending() {
+            self.insert.cancel();
+            let _ = self.controller.answer_insert_state(AnswerInsertUi::Failed);
+        }
+        self.release_push_to_talk(false);
+        self.live_audio_enabled = false;
+        if let Some(host) = self.host.as_mut() {
+            match host.stop() {
+                Ok(events) => self.forward(events),
+                Err(error) => {
+                    let _ = self.controller.log("drive_revoke_stop_failed", error);
+                }
+            }
+        }
         self.disconnect_inner(false);
     }
 
@@ -789,7 +835,9 @@ impl Worker {
         self.remembered_task_ids.clear();
         self.presented_confirm = None;
         self.publish_lesson_ui();
-        let _ = self.controller.session_status(false, None);
+        let _ = self
+            .controller
+            .session_status_with_mode(false, Mode::DryRun.as_str(), None);
         let _ = self.controller.set_confirm(None);
     }
 
@@ -810,6 +858,10 @@ impl Worker {
         if !snapshot.consented || !snapshot.screen_shared {
             return Err("screen sharing was not approved".into());
         }
+        if self.drive_active() && !snapshot.drive_consented {
+            self.revoke_drive();
+            return Err("Drive consent was revoked; the Drive session was disconnected".into());
+        }
         let events = self.host.as_mut().ok_or("not connected")?.submit(text)?;
         self.forward(events);
         let _ = self.controller.session_status(true, None);
@@ -818,10 +870,14 @@ impl Worker {
 
     fn tick(&mut self) {
         let mut hotkey_down = false;
+        let mut orb_voice_down = false;
         let mut voice_available = false;
+        let mut drive_consent_revoked = false;
         self.refresh_password_mask();
         if let Ok(snapshot) = self.controller.snapshot() {
             hotkey_down = snapshot.hotkey_down;
+            orb_voice_down = snapshot.orb_voice_down;
+            drive_consent_revoked = self.drive_active() && !snapshot.drive_consented;
             voice_available = snapshot.features.live_duplex
                 && snapshot.consented
                 && snapshot.connected
@@ -836,6 +892,10 @@ impl Worker {
                 }
                 self.drawing_capture = Some(capture);
             }
+        }
+        if drive_consent_revoked {
+            self.revoke_drive();
+            return;
         }
         let Some(host) = self.host.as_mut() else {
             return;
@@ -858,7 +918,7 @@ impl Worker {
             }
         }
         self.reconcile_presented_confirm();
-        self.sync_push_to_talk(hotkey_down && voice_available);
+        self.sync_push_to_talk(push_to_talk_down(hotkey_down, orb_voice_down) && voice_available);
         if self.overlay_enabled {
             while let Some(action) = crate::overlay_native::take_action() {
                 if let Some(host) = self.host.as_mut() {
@@ -1196,6 +1256,10 @@ fn pointer_position() -> Result<(f64, f64), String> {
     Ok((f64::from(point.x), f64::from(point.y)))
 }
 
+fn push_to_talk_down(hotkey_down: bool, orb_voice_down: bool) -> bool {
+    hotkey_down || orb_voice_down
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
@@ -1207,7 +1271,7 @@ mod tests {
 
     use super::*;
     use crate::audio::AudioFactory;
-    use crate::runtime::{ControllerWorker, FeatureFlags, NoopEventSink};
+    use crate::runtime::{ControllerClient, ControllerWorker, FeatureFlags, NoopEventSink};
     use crate::testing::{FakeAudioDevice, FakeClock};
 
     fn insert_command(cmd_id: &str, line: &str, mode: Mode) -> HostEvent {
@@ -1456,6 +1520,10 @@ mod tests {
     }
 
     fn fake_brain() -> Option<FakeBrain> {
+        fake_brain_with_owner(None)
+    }
+
+    fn fake_brain_with_owner(owner_token: Option<&str>) -> Option<FakeBrain> {
         let Ok(python) = std::env::var("FREEFALL_PYTHON") else {
             return None;
         };
@@ -1471,7 +1539,8 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&data).unwrap();
-        let mut child = Command::new(python)
+        let mut command = Command::new(python);
+        command
             .arg(root.join("clients/scripts/fake_brain.py"))
             .arg("--data-dir")
             .arg(&data)
@@ -1479,12 +1548,15 @@ mod tests {
             .env_remove("OPENAI_API_KEY")
             .env_remove("GEMINI_API_KEY")
             .env_remove("OPENROUTER_API_KEY")
-            .env_remove("FREEFALL_OWNER_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::inherit());
+        if let Some(token) = owner_token {
+            command.env("FREEFALL_OWNER_TOKEN", token);
+        } else {
+            command.env_remove("FREEFALL_OWNER_TOKEN");
+        }
+        let mut child = command.spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
@@ -1497,6 +1569,35 @@ mod tests {
             child,
             url: format!("ws://127.0.0.1:{port}/v1/session"),
         })
+    }
+
+    fn test_worker(
+        controller: ControllerClient,
+        directory: &std::path::Path,
+        mode: Mode,
+        host: Option<Host<WsTransport>>,
+    ) -> Worker {
+        Worker {
+            controller,
+            host,
+            live_audio_enabled: false,
+            push_to_talk: false,
+            voice_retry_after: Instant::now(),
+            voice_failure_reported: false,
+            overlay_enabled: false,
+            private_mode: false,
+            drawing_capture: Some(false),
+            mode,
+            last_password_check: Instant::now(),
+            password_mask_failed: false,
+            lesson: Lesson::default(),
+            memory: Arc::new(MemoryStore::load(directory.join("memory.json"))),
+            content_settings: Arc::new(ContentSettingsStore::load(directory.join("content.json"))),
+            safety_settings: Arc::new(SafetySettingsStore::load(directory.join("safety.json"))),
+            remembered_task_ids: HashSet::new(),
+            insert: PendingInsert::default(),
+            presented_confirm: None,
+        }
     }
 
     fn square_pcm_100ms() -> Vec<u8> {
@@ -1699,5 +1800,92 @@ mod tests {
         drop(worker);
         controller_worker.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn revoking_drive_stops_its_session_and_keeps_other_modes_connected() {
+        let directory = std::env::temp_dir().join(format!(
+            "freefall-drive-revocation-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let factory: AudioFactory = Arc::new(|| Ok(Box::new(FakeAudioDevice::default())));
+        let controller_worker = ControllerWorker::start(
+            crate::initial_snapshot(None, FeatureFlags::disabled()),
+            directory.join("controller.log"),
+            directory.join("history.json"),
+            Arc::new(FakeClock::new(10)),
+            Arc::new(NoopEventSink),
+            factory,
+        )
+        .unwrap();
+        let controller = controller_worker.client();
+        controller.request_consent().unwrap();
+        controller.approve_consent().unwrap();
+        controller.request_drive_consent().unwrap();
+        controller.approve_drive_consent().unwrap();
+        controller.session_status_with_mode(true, "drive", None).unwrap();
+
+        let mut simulated = test_worker(controller.clone(), &directory, Mode::Drive, None);
+        simulated.insert.begin();
+        simulated.revoke_drive();
+        let revoked = controller.deny_drive_consent().unwrap();
+        assert!(!revoked.connected);
+        assert_eq!(revoked.session_mode, "dry-run");
+        assert!(!revoked.drive_consented);
+        assert_eq!(revoked.answer_insert, AnswerInsertUi::Failed);
+        assert_eq!(simulated.mode, Mode::DryRun);
+        assert!(simulated.host.is_none());
+
+        controller.request_drive_consent().unwrap();
+        controller.approve_drive_consent().unwrap();
+        controller.session_status_with_mode(true, "guide", None).unwrap();
+        let mut guide = test_worker(controller.clone(), &directory, Mode::Guide, None);
+        guide.revoke_drive();
+        let kept = controller.snapshot().unwrap();
+        assert!(kept.connected);
+        assert_eq!(kept.session_mode, "guide");
+        assert_eq!(guide.mode, Mode::Guide);
+        drop(guide);
+        drop(simulated);
+
+        let owner_token = format!("test-drive-owner-token-{}-0123456789abcdef", std::process::id());
+        if let Some(brain) = fake_brain_with_owner(Some(&owner_token)) {
+            let mut options = HostOptions::new(freefall_windows::CLIENT_NAME, &brain.url);
+            options.mode = Mode::Drive;
+            options.allow_drive = true;
+            options.owner_token = Some(owner_token);
+            let (host, initial) = Host::connect(options, fakes::backends(None).0, Box::new(Vec::new)).unwrap();
+            controller.session_status_with_mode(true, "drive", None).unwrap();
+            let mut active = test_worker(controller.clone(), &directory, Mode::Drive, Some(host));
+            active.forward(initial);
+            assert!(active.host.is_some());
+            active.revoke_drive();
+            let after = controller.snapshot().unwrap();
+            assert!(active.host.is_none());
+            assert_eq!(active.mode, Mode::DryRun);
+            assert!(!after.connected);
+            assert_eq!(after.session_mode, "dry-run");
+            drop(active);
+        }
+
+        controller_worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn push_to_talk_combines_independent_hotkey_and_orb_sources() {
+        assert!(!push_to_talk_down(false, false));
+        assert!(push_to_talk_down(true, false));
+        assert!(push_to_talk_down(false, true));
+        assert!(push_to_talk_down(true, true));
+        assert!(
+            push_to_talk_down(true, false),
+            "releasing the orb must not stop a held shortcut"
+        );
+        assert!(
+            push_to_talk_down(false, true),
+            "releasing the shortcut must not stop an active orb turn"
+        );
     }
 }

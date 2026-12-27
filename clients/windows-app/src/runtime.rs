@@ -91,6 +91,8 @@ pub struct AppSnapshot {
     pub overlay_backend: String,
     pub hotkey_spec: String,
     pub hotkey_down: bool,
+    pub orb_voice_down: bool,
+    pub voice_input_active: bool,
     pub hotkey_presses: u64,
     pub command_box_requests: u64,
     pub shortcuts_ready: bool,
@@ -110,6 +112,7 @@ pub struct AppSnapshot {
     pub live: LiveUi,
     pub speech: SpeechUi,
     pub connected: bool,
+    pub session_mode: String,
     pub session_error: Option<String>,
     pub provider_health: Option<crate::provider_health::ProviderHealthUi>,
     pub pending_confirm: Option<ConfirmPrompt>,
@@ -201,6 +204,10 @@ enum RuntimeCommand {
     SetHotkey {
         down: bool,
         reply: SyncSender<()>,
+    },
+    SetOrbVoice {
+        down: bool,
+        reply: SyncSender<Result<(), String>>,
     },
     SetTrayReady {
         reply: SyncSender<()>,
@@ -331,6 +338,7 @@ enum RuntimeCommand {
     },
     SessionStatus {
         connected: bool,
+        mode: Option<String>,
         error: Option<String>,
         reply: SyncSender<()>,
     },
@@ -492,6 +500,10 @@ impl ControllerClient {
 
     pub fn set_hotkey(&self, down: bool) -> Result<(), String> {
         self.request_snapshot(|reply| RuntimeCommand::SetHotkey { down, reply })
+    }
+
+    pub fn set_orb_voice(&self, down: bool) -> Result<(), String> {
+        self.request_snapshot(|reply| RuntimeCommand::SetOrbVoice { down, reply })?
     }
 
     pub fn set_tray_ready(&self) -> Result<(), String> {
@@ -666,6 +678,21 @@ impl ControllerClient {
     pub fn session_status(&self, connected: bool, error: Option<String>) -> Result<(), String> {
         self.request_snapshot(|reply| RuntimeCommand::SessionStatus {
             connected,
+            mode: None,
+            error,
+            reply,
+        })
+    }
+
+    pub fn session_status_with_mode(
+        &self,
+        connected: bool,
+        mode: impl Into<String>,
+        error: Option<String>,
+    ) -> Result<(), String> {
+        self.request_snapshot(|reply| RuntimeCommand::SessionStatus {
+            connected,
+            mode: Some(mode.into()),
             error,
             reply,
         })
@@ -847,6 +874,37 @@ impl Runtime {
                 self.live.ui().phase,
                 crate::live::LivePhase::Off | crate::live::LivePhase::Failed
             )
+    }
+
+    fn set_voice_input_active(&mut self, active: bool) {
+        self.changed("voice_input", |snapshot| {
+            if snapshot.voice_input_active == active {
+                false
+            } else {
+                snapshot.voice_input_active = active;
+                true
+            }
+        });
+    }
+
+    fn clear_voice_inputs(&mut self, kind: &str, clear_hotkey: bool) {
+        self.voice_active = false;
+        self.changed(kind, |snapshot| {
+            let mut changed = false;
+            if snapshot.orb_voice_down {
+                snapshot.orb_voice_down = false;
+                changed = true;
+            }
+            if snapshot.voice_input_active {
+                snapshot.voice_input_active = false;
+                changed = true;
+            }
+            if clear_hotkey && snapshot.hotkey_down {
+                snapshot.hotkey_down = false;
+                changed = true;
+            }
+            changed
+        });
     }
 
     fn stop_speech(&mut self) {
@@ -1210,6 +1268,45 @@ fn run(
                 );
                 let _ = reply.send(());
             }
+            RuntimeCommand::SetOrbVoice { down, reply } => {
+                let result = if down {
+                    let live_available = matches!(
+                        runtime.live.ui().phase,
+                        crate::live::LivePhase::Off | crate::live::LivePhase::Failed
+                    );
+                    if !runtime.snapshot.features.live_duplex {
+                        Err("feature is disabled".to_string())
+                    } else if !runtime.snapshot.consented || !runtime.snapshot.connected {
+                        Err("voice requires an approved connected session".to_string())
+                    } else if !live_available {
+                        Err("Live already owns the audio endpoints".to_string())
+                    } else {
+                        runtime.stop_speech();
+                        runtime.changed("orb_voice", |snapshot| {
+                            if snapshot.orb_voice_down {
+                                false
+                            } else {
+                                snapshot.orb_voice_down = true;
+                                true
+                            }
+                        });
+                        runtime.log.write("orb_voice_down", "push-to-talk toggled");
+                        Ok(())
+                    }
+                } else {
+                    runtime.changed("orb_voice", |snapshot| {
+                        if snapshot.orb_voice_down {
+                            snapshot.orb_voice_down = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    runtime.log.write("orb_voice_up", "push-to-talk toggled");
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
             RuntimeCommand::SetTrayReady { reply } => {
                 runtime.changed("tray_ready", |snapshot| {
                     snapshot.tray_ready = true;
@@ -1270,6 +1367,8 @@ fn run(
             }
             RuntimeCommand::CancelWork { reply } => {
                 runtime.stop_speech();
+                runtime.invalidate_audio();
+                runtime.stop_audio();
                 let now = runtime.now_ms();
                 runtime.changed("work_cancelled", |snapshot| {
                     let had_confirmation = snapshot.pending_confirm.take().is_some();
@@ -1277,6 +1376,10 @@ fn run(
                     if insert_changed {
                         snapshot.answer_insert = AnswerInsertUi::Failed;
                     }
+                    let voice_changed = snapshot.orb_voice_down || snapshot.hotkey_down || snapshot.voice_input_active;
+                    snapshot.orb_voice_down = false;
+                    snapshot.hotkey_down = false;
+                    snapshot.voice_input_active = false;
                     let task_changed = snapshot.current_task.as_mut().is_some_and(|task| {
                         if matches!(task.state.as_str(), "active" | "queued") {
                             task.state = "stopped".into();
@@ -1286,8 +1389,9 @@ fn run(
                             false
                         }
                     });
-                    had_confirmation || insert_changed || task_changed
+                    had_confirmation || insert_changed || voice_changed || task_changed
                 });
+                runtime.voice_active = false;
                 let _ = reply.send(runtime.snapshot.clone());
             }
             RuntimeCommand::DismissCurrentAnswer { reply } => {
@@ -1349,6 +1453,7 @@ fn run(
             RuntimeCommand::LiveStart { reply } => {
                 runtime.stop_speech();
                 runtime.voice_active = false;
+                runtime.clear_voice_inputs("voice_input", true);
                 runtime.live.request_start(runtime.snapshot.live_consented);
                 runtime.stop_audio();
                 runtime.publish_live("live_start_requested");
@@ -1372,6 +1477,7 @@ fn run(
                 let _plan = runtime.live.stop();
                 runtime.invalidate_audio();
                 runtime.stop_audio();
+                runtime.clear_voice_inputs("voice_input", true);
                 runtime.publish_live("live_stop_requested");
                 let _ = reply.send(runtime.snapshot.clone());
             }
@@ -1393,6 +1499,9 @@ fn run(
                     }
                 } else {
                     runtime.stop_audio();
+                    if !state.on {
+                        runtime.clear_voice_inputs("voice_input", true);
+                    }
                 }
                 runtime.publish_live("live_state");
                 let _ = reply.send(());
@@ -1415,6 +1524,7 @@ fn run(
                 runtime.live.disconnected(reason);
                 runtime.invalidate_audio();
                 runtime.stop_audio();
+                runtime.clear_voice_inputs("voice_input", true);
                 runtime.publish_live("live_disconnected");
                 let _ = reply.send(());
             }
@@ -1439,7 +1549,14 @@ fn run(
                 } else {
                     runtime.stop_speech();
                     runtime.stop_audio();
-                    runtime.start_audio().map(|()| runtime.voice_active = true)
+                    match runtime.start_audio() {
+                        Ok(()) => {
+                            runtime.voice_active = true;
+                            runtime.set_voice_input_active(true);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
                 };
                 let _ = reply.send(result);
             }
@@ -1447,6 +1564,7 @@ fn run(
                 runtime.voice_active = false;
                 runtime.invalidate_audio();
                 runtime.stop_audio();
+                runtime.set_voice_input_active(false);
                 let _ = reply.send(());
             }
             RuntimeCommand::LiveInput { reply } => {
@@ -1613,21 +1731,33 @@ fn run(
             }
             RuntimeCommand::SessionStatus {
                 connected,
+                mode,
                 error,
                 reply,
             } => {
                 if !connected {
                     runtime.stop_speech();
+                    runtime.voice_active = false;
+                    runtime.invalidate_audio();
+                    runtime.stop_audio();
                 }
                 runtime.changed("session_status", |snapshot| {
                     let mut changed = snapshot.connected != connected || snapshot.session_error != error;
                     snapshot.connected = connected;
+                    if let Some(mode) = mode {
+                        changed |= snapshot.session_mode != mode;
+                        snapshot.session_mode = mode;
+                    }
                     snapshot.session_error = error;
                     if !connected || snapshot.session_error.is_none() {
                         changed |= snapshot.provider_health.take().is_some();
                     }
                     if !connected {
                         snapshot.pending_confirm = None;
+                        changed |= snapshot.orb_voice_down || snapshot.hotkey_down || snapshot.voice_input_active;
+                        snapshot.orb_voice_down = false;
+                        snapshot.hotkey_down = false;
+                        snapshot.voice_input_active = false;
                     }
                     changed
                 });
