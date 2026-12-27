@@ -57,8 +57,21 @@
           </div>
         </nav>
         <div class="sidebar-foot">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span data-i18n="brand.tagline">清楚授权 · 随时停止</span>
+          <button
+            id="minimize-to-orb"
+            class="sidebar-orb-button"
+            type="button"
+            aria-label="收起为悬浮圆球"
+            title="收起为悬浮圆球"
+            data-i18n-attr="aria-label:orb.minimize;title:orb.minimize"
+          >
+            <span class="orb-mini-icon" aria-hidden="true"></span>
+            <span class="sidebar-orb-label" data-i18n="orb.minimize">收起为悬浮圆球</span>
+          </button>
+          <div class="sidebar-foot-status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span data-i18n="brand.tagline">清楚授权 · 随时停止</span>
+          </div>
         </div>
       </aside>
       <div
@@ -172,6 +185,7 @@
             <label>
               <span data-i18n="home.connect.target">目标应用</span>
               <input id="private-target" type="text" placeholder="后台模式必填，例如 notepad" data-i18n-attr="placeholder:home.connect.targetPlaceholder" />
+              <small class="field-hint" data-i18n="home.connect.targetHint">后台模式必填；填写后，所有模式都只针对这个应用，更改后重连生效。</small>
             </label>
           </div>
         </details>
@@ -608,6 +622,7 @@
               <option value="gemini" data-i18n="planningModel.provider.gemini">Gemini</option>
               <option value="deepseek" data-i18n="planningModel.provider.deepseek">DeepSeek</option>
               <option value="local" data-i18n="planningModel.provider.local">本机 Ollama</option>
+              <option value="magpie" hidden data-i18n="planningModel.provider.magpie">Magpie（本机网关）</option>
               <option value="demo" data-i18n="planningModel.provider.demo">离线 Demo</option>
             </select>
           </label>
@@ -995,6 +1010,19 @@
           <input id="brain-auto-start" type="checkbox" />
           <span data-i18n="brainAuto.enabled">自动启动并管理 Freefall 本机 brain</span>
         </label>
+        <div id="brain-runtime-panel" class="brain-runtime">
+          <div class="brain-runtime-copy" aria-live="polite">
+            <span id="brain-runtime-dot" class="brain-runtime-dot" aria-hidden="true"></span>
+            <span>
+              <strong id="brain-runtime-state" data-i18n="brainRestart.state.checking">正在读取运行状态…</strong>
+              <span id="brain-runtime-detail" class="muted"></span>
+            </span>
+          </div>
+          <div class="actions">
+            <button id="brain-restart" class="primary" data-i18n="brainRestart.action">重启本机 brain</button>
+          </div>
+          <p id="brain-runtime-note" class="muted" data-i18n="brainRestart.note">只有由 Freefall 启动并管理的本机 brain 可以在这里重启；外部进程请在其启动位置管理。</p>
+        </div>
         <p id="brain-auto-result" class="result" aria-live="polite"></p>
       </section>
 

@@ -93,6 +93,8 @@ const buttons = {
   shortcutSave: byId("shortcut-save"),
   shortcutReset: byId("shortcut-reset"),
   brainAutoStart: byId("brain-auto-start"),
+  brainRestart: byId("brain-restart"),
+  minimizeToOrb: byId("minimize-to-orb"),
   startupRegistrationEnabled: byId("startup-registration-enabled"),
   safetyConfirmRisky: byId("safety-confirm-risky"),
   safetyCountdown: byId("safety-countdown"),
@@ -194,6 +196,7 @@ let snapshot;
 let busy = false;
 let renderedConfirmId = null;
 let appliedSessionMode = "dry-run";
+let requestedSessionMode = null;
 let pendingBackendSnapshot;
 let historyLoaded = false;
 let historyRecords = [];
@@ -229,6 +232,13 @@ let shortcutSettingsLoaded = false;
 let brainSettingsLoaded = false;
 let brainAutoStart = true;
 let brainAutoNotice = null;
+let brainRuntimeStatus = { state: "checking", running: null, canRestart: false };
+let brainRuntimeLoaded = false;
+let brainRuntimeError = null;
+let brainRuntimeNotice = null;
+let brainRestartBusy = false;
+let brainRuntimeRequest = 0;
+let brainRuntimeRefreshTimer = null;
 let startupRegistrationLoaded = false;
 let startupRegistration = { enabled: false, registered: false, needsRepair: false };
 let startupRegistrationNotice = null;
@@ -344,6 +354,8 @@ const disclosureRecipientKeys = {
   "planner:deepseek": "disclosure.recipient.planner.deepseek",
   "planner:alibaba": "disclosure.recipient.planner.alibaba",
   "planner:local": "disclosure.recipient.planner.local",
+  "planner:magpie": "disclosure.recipient.planner.magpie",
+  "planner:demo": "disclosure.recipient.planner.demo",
   "planner:other-vendor": "disclosure.recipient.planner.other-vendor",
   "live:google": "disclosure.recipient.live.google",
   "live:openai": "disclosure.recipient.live.openai",
@@ -390,6 +402,7 @@ function activatePane(name, persist = true) {
   if (name === "system") {
     void refreshPrivacyPolicy();
     void refreshCapabilityReadiness();
+    void refreshBrainRuntimeStatus();
   }
 }
 
@@ -1422,7 +1435,11 @@ function renderPlanningModel(syncDraft = false) {
       })
     : "";
   buttons.planningModelSave.disabled =
-    busy || planningModelLoadState !== "ready" || !planningDraft.model.trim();
+    busy ||
+    planningModelLoadState !== "ready" ||
+    !planningDraft.model.trim() ||
+    planningDraft.provider === "magpie";
+  buttons.planningModelName.readOnly = planningDraft.provider === "magpie";
 
   for (const [id, view] of Object.entries(planningKeyViews)) {
     const provider = planningProvider(id);
@@ -1664,16 +1681,56 @@ function renderShortcutResult(tone, message) {
   result.textContent = message ?? "";
 }
 
+function brainRuntimeStatusIsValid(status) {
+  const states = new Set(["managed", "reused", "starting", "stopped", "conflict", "external"]);
+  return Boolean(
+    status &&
+      states.has(status.state) &&
+      (status.running === true || status.running === false || status.running === null) &&
+      typeof status.canRestart === "boolean",
+  );
+}
+
+function renderBrainRuntime() {
+  const state = brainRuntimeLoaded
+    ? brainRuntimeStatus.state
+    : brainRuntimeError
+      ? "unavailable"
+      : "checking";
+  const panel = byId("brain-runtime-panel");
+  panel.dataset.state = state;
+  byId("brain-runtime-state").textContent = i18n.t(`brainRestart.state.${state}`);
+  const detailKey = `brainRestart.detail.${state}`;
+  byId("brain-runtime-detail").textContent =
+    state === "unavailable"
+      ? i18n.t(detailKey, { error: brainRuntimeError ?? "" })
+      : i18n.t(detailKey);
+  byId("brain-runtime-note").textContent = i18n.t(
+    brainAutoStart ? "brainRestart.note" : "brainRestart.autoStartOff",
+  );
+  buttons.brainRestart.disabled =
+    busy ||
+    brainRestartBusy ||
+    !brainRuntimeLoaded ||
+    !brainRuntimeStatus.canRestart ||
+    !brainAutoStart;
+  buttons.brainRestart.textContent = i18n.t(
+    brainRestartBusy ? "brainRestart.restarting" : "brainRestart.action",
+  );
+}
+
 function renderBrainSettings() {
   buttons.brainAutoStart.checked = brainAutoStart;
   buttons.brainAutoStart.disabled = busy || !brainSettingsLoaded;
+  renderBrainRuntime();
   const result = byId("brain-auto-result");
   result.className = "result";
-  result.hidden = !brainAutoNotice;
-  result.textContent = brainAutoNotice
-    ? i18n.t(brainAutoNotice.key, brainAutoNotice.values ?? {})
+  const notice = brainRuntimeNotice ?? brainAutoNotice;
+  result.hidden = !notice;
+  result.textContent = notice
+    ? i18n.t(notice.key, notice.values ?? {})
     : "";
-  if (brainAutoNotice) result.classList.add(brainAutoNotice.tone);
+  if (notice) result.classList.add(notice.tone);
 }
 
 async function refreshBrainSettings() {
@@ -1696,9 +1753,84 @@ async function refreshBrainSettings() {
   renderBrainSettings();
 }
 
+function scheduleBrainRuntimeRefresh() {
+  clearTimeout(brainRuntimeRefreshTimer);
+  brainRuntimeRefreshTimer = null;
+  if (
+    brainRuntimeLoaded &&
+    brainRuntimeStatus.state === "starting" &&
+    document.body.dataset.pane === "system" &&
+    !busy
+  ) {
+    brainRuntimeRefreshTimer = setTimeout(() => {
+      if (document.body.dataset.pane === "system" && !busy) {
+        void refreshBrainRuntimeStatus();
+      }
+    }, 1000);
+  }
+}
+
+async function refreshBrainRuntimeStatus() {
+  const request = ++brainRuntimeRequest;
+  try {
+    const status = await invoke("brain_runtime_status_get");
+    if (!brainRuntimeStatusIsValid(status)) throw new Error("invalid brain runtime status");
+    if (request !== brainRuntimeRequest) return;
+    brainRuntimeStatus = status;
+    brainRuntimeLoaded = true;
+    brainRuntimeError = null;
+  } catch (error) {
+    if (request !== brainRuntimeRequest) return;
+    brainRuntimeStatus = { state: "checking", running: null, canRestart: false };
+    brainRuntimeLoaded = false;
+    brainRuntimeError = String(error);
+  }
+  renderBrainSettings();
+  scheduleBrainRuntimeRefresh();
+}
+
+async function restartLocalBrain() {
+  if (brainRestartBusy) return;
+  const request = ++brainRuntimeRequest;
+  busy = true;
+  brainRestartBusy = true;
+  brainRuntimeNotice = null;
+  render(snapshot);
+  try {
+    const result = await invoke("restart_local_brain");
+    if (
+      !result ||
+      typeof result.restarted !== "boolean" ||
+      !brainRuntimeStatusIsValid(result.status)
+    ) {
+      throw new Error("invalid brain restart result");
+    }
+    if (request !== brainRuntimeRequest) return;
+    brainRuntimeStatus = result.status;
+    brainRuntimeLoaded = true;
+    brainRuntimeError = null;
+    brainRuntimeNotice = result.restarted
+      ? { tone: "ok", key: "brainRestart.restarted" }
+      : { tone: "bad", key: "brainRestart.notManaged" };
+    brainAutoNotice = null;
+  } catch (error) {
+    if (request !== brainRuntimeRequest) return;
+    brainRuntimeNotice = {
+      tone: "bad",
+      key: "brainRestart.failed",
+      values: { error: String(error) },
+    };
+  } finally {
+    brainRestartBusy = false;
+    finishBusy();
+    scheduleBrainRuntimeRefresh();
+  }
+}
+
 async function saveBrainAutoStart() {
   busy = true;
   brainAutoNotice = null;
+  brainRuntimeNotice = null;
   render(snapshot);
   try {
     const saved = await invoke("save_brain_settings", {
@@ -2537,7 +2669,10 @@ function renderMagpieStatus() {
   } else if (magpieStatus.kind === "applying") {
     result.textContent = i18n.t("models.applying");
   } else if (magpieStatus.kind === "configured") {
-    result.textContent = i18n.t("models.configured", { model: magpieStatus.model });
+    result.textContent = i18n.t(
+      magpieStatus.restarted ? "models.configured" : "models.configuredPendingRestart",
+      { model: magpieStatus.model },
+    );
     result.classList.add("ok");
   } else if (magpieStatus.kind === "error") {
     result.textContent = i18n.t("common.failed", {
@@ -2881,9 +3016,19 @@ async function replayOnboarding() {
   }
 }
 
+function syncAppliedSessionMode(next) {
+  if (!next?.connected || !modeKeys[next.sessionMode]) return;
+  appliedSessionMode = next.sessionMode;
+  if (!busy && (!requestedSessionMode || requestedSessionMode === next.sessionMode)) {
+    requestedSessionMode = null;
+    buttons.sessionMode.value = next.sessionMode;
+  }
+}
+
 function render(next) {
   if (!next || (snapshot && next.revision < snapshot.revision)) return;
   snapshot = next;
+  syncAppliedSessionMode(next);
   if (next.commandBoxRequests > handledCommandBoxRequest) {
     handledCommandBoxRequest = next.commandBoxRequests;
     activatePane("home");
@@ -3097,13 +3242,29 @@ buttons.driveApprove.addEventListener("click", async () => {
   }
 });
 buttons.driveDeny.addEventListener("click", async () => {
-  const completed = await action(i18n.t("drive.deny"), "deny_drive_consent");
-  if (completed && buttons.sessionMode.value === "drive" && !snapshot?.driveConsented) {
-    buttons.sessionMode.value = appliedSessionMode;
+  await action(i18n.t("drive.deny"), "deny_drive_consent");
+  if (buttons.sessionMode.value === "drive" && !snapshot?.driveConsented) {
+    const safeMode =
+      snapshot?.sessionMode && modeKeys[snapshot.sessionMode]
+        ? snapshot.sessionMode
+        : "dry-run";
+    requestedSessionMode = null;
+    appliedSessionMode = safeMode;
+    buttons.sessionMode.value = safeMode;
     render(snapshot);
   }
 });
 buttons.quit.addEventListener("click", () => invoke("finish_poc", { code: 0 }));
+buttons.minimizeToOrb.addEventListener("click", async () => {
+  if (busy) return;
+  try {
+    await invoke("minimize_to_orb");
+  } catch (error) {
+    const message = i18n.t("orb.minimizeFailed", { error: String(error) });
+    showSessionError(message);
+    buttons.minimizeToOrb.title = message;
+  }
+});
   buttons.diagnosticCopy.addEventListener("click", copyDiagnosticReport);
 buttons.privacyHome.addEventListener("click", () => activatePane("home"));
 buttons.privacyTeaching.addEventListener("click", () => activatePane("teaching"));
@@ -3114,6 +3275,7 @@ buttons.historySearch.addEventListener("input", (event) => {
 });
 buttons.recentSeeAll.addEventListener("click", () => activatePane("history"));
 buttons.brainAutoStart.addEventListener("change", saveBrainAutoStart);
+buttons.brainRestart.addEventListener("click", restartLocalBrain);
 buttons.startupRegistrationEnabled.addEventListener("change", saveStartupRegistration);
 buttons.safetySave.addEventListener("click", saveSafetySettings);
 buttons.memoryEnabled.addEventListener("change", saveContentSettings);
@@ -3239,8 +3401,15 @@ function connectionSettings() {
 
 async function connectFromControls() {
   const settings = connectionSettings();
-  await invoke("connect_session", settings);
-  appliedSessionMode = settings.mode;
+  const applied = await invoke("connect_session", settings);
+  const effectiveMode = applied?.sessionMode ?? settings.mode;
+  appliedSessionMode = modeKeys[effectiveMode] ? effectiveMode : settings.mode;
+  requestedSessionMode = null;
+  if (modeKeys[appliedSessionMode]) {
+    buttons.sessionMode.value = appliedSessionMode;
+  }
+  if (applied) render(applied);
+  return applied;
 }
 
 function showSessionError(error) {
@@ -3276,10 +3445,13 @@ async function changeSessionMode() {
     return;
   }
   const requestedMode = buttons.sessionMode.value;
+  requestedSessionMode = requestedMode;
   if (requestedMode === "drive" && !snapshot.driveConsented) {
-    byId("session-error").hidden = true;
-    render(snapshot);
-    return;
+    if (planningModelStatus?.provider !== "demo") {
+      byId("session-error").hidden = true;
+      render(snapshot);
+      return;
+    }
   }
   let failure = null;
   busy = true;
@@ -3288,6 +3460,7 @@ async function changeSessionMode() {
     await connectFromControls();
   } catch (error) {
     failure = error;
+    requestedSessionMode = null;
     buttons.sessionMode.value = appliedSessionMode;
   } finally {
     finishBusy();
@@ -3815,6 +3988,9 @@ buttons.speechStop.addEventListener("click", () =>
   speechAction(i18n.t("speech.stop"), "speech_stop"),
 );
 buttons.sessionMode.addEventListener("change", () => changeSessionMode());
+byId("private-target").addEventListener("change", () => {
+  if (snapshot?.connected && !busy) changeSessionMode();
+});
 byId("brain-url").addEventListener("input", updateConnectionHint);
 buttons.capabilityRecheck.addEventListener("click", () => {
   void refreshCapabilityReadiness(true);
@@ -3977,7 +4153,13 @@ async function applyMagpie() {
       gateway: buttons.magpieGateway.value.trim(),
       model,
     });
-    magpieStatus = { kind: "configured", model: result.model };
+    magpieStatus = {
+      kind: "configured",
+      model: result.model,
+      restarted: result.restart_required === false,
+    };
+    await refreshPlanningModelSettings(true);
+    await refreshPlanningReadiness();
   } catch (error) {
     magpieStatus = {
       kind: "error",
@@ -4280,6 +4462,7 @@ async function start() {
   await refreshAppVersion();
   await refreshShortcutSettings();
   await refreshBrainSettings();
+  await refreshBrainRuntimeStatus();
   await refreshStartupRegistration();
   await refreshMicrophoneSettings();
   await refreshOnboarding(true);

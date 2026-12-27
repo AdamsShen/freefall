@@ -233,6 +233,86 @@ h2 {
   align-items: center;
 }
 
+.brain-runtime {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(161, 145, 222, 0.16);
+  border-radius: 14px;
+  background: rgba(10, 9, 25, 0.24);
+}
+
+.brain-runtime-copy {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.brain-runtime-copy > span:last-child {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.brain-runtime-copy strong {
+  color: #ece7ff;
+  font-size: 13px;
+}
+
+.brain-runtime-copy .muted {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.brain-runtime-dot {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: #9c8cff;
+  box-shadow: 0 0 0 4px rgba(132, 107, 239, 0.12);
+}
+
+.brain-runtime[data-state="managed"] .brain-runtime-dot,
+.brain-runtime[data-state="reused"] .brain-runtime-dot {
+  background: #70dda6;
+  box-shadow: 0 0 0 4px rgba(83, 190, 137, 0.12);
+}
+
+.brain-runtime[data-state="starting"] .brain-runtime-dot {
+  background: #f0b768;
+  box-shadow: 0 0 0 4px rgba(231, 164, 85, 0.12);
+}
+
+.brain-runtime[data-state="conflict"] .brain-runtime-dot {
+  background: #ee858e;
+  box-shadow: 0 0 0 4px rgba(223, 91, 104, 0.12);
+}
+
+.brain-runtime[data-state="stopped"] .brain-runtime-dot,
+.brain-runtime[data-state="external"] .brain-runtime-dot,
+.brain-runtime[data-state="unavailable"] .brain-runtime-dot {
+  background: #77738d;
+  box-shadow: 0 0 0 4px rgba(119, 115, 141, 0.12);
+}
+
+.brain-runtime .actions {
+  justify-content: flex-end;
+}
+
+.brain-runtime > .muted {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
 .copy {
   max-width: 590px;
   margin-top: 9px;
@@ -695,6 +775,12 @@ button:disabled {
   color: #9992b2;
   font-size: 11px;
   font-weight: 600;
+}
+
+.advanced-grid .field-hint {
+  color: #77718e;
+  font-size: 10px;
+  line-height: 1.45;
 }
 
 input[type="url"],
@@ -1523,6 +1609,14 @@ footer {
     grid-template-columns: 1fr;
   }
 
+  .brain-runtime {
+    grid-template-columns: 1fr;
+  }
+
+  .brain-runtime .actions {
+    justify-content: flex-start;
+  }
+
   .settings-card {
     grid-template-columns: 1fr;
   }
@@ -1752,9 +1846,8 @@ button.nav-item.active {
 }
 
 .sidebar-foot {
-  display: flex;
-  align-items: center;
-  gap: 9px;
+  display: grid;
+  gap: 10px;
   margin-top: auto;
   padding: 16px 10px 0;
   border-top: 1px solid rgba(161, 145, 222, 0.1);
@@ -1762,9 +1855,55 @@ button.nav-item.active {
   font-size: 10px;
 }
 
+.sidebar-orb-button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 9px;
+  border: 1px solid rgba(161, 145, 222, 0.14);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: none;
+  color: #b8b0d4;
+  font-size: 11px;
+  text-align: left;
+}
+
+.sidebar-orb-button:hover:not(:disabled),
+.sidebar-orb-button:focus-visible {
+  border-color: rgba(158, 135, 255, 0.34);
+  background: rgba(115, 86, 232, 0.16);
+  color: #f0ecff;
+}
+
+.orb-mini-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 26%, #b5a5ff 0%, #8a72ff 28%, #5f43d7 68%, #38228a 100%);
+  box-shadow: 0 3px 9px rgba(84, 55, 207, 0.36);
+}
+
+.sidebar-foot-status {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 9px;
+}
+
+.sidebar-foot-status > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sidebar-foot .status-dot {
   width: 6px;
   height: 6px;
+  flex: 0 0 6px;
   background: #72d9a3;
   box-shadow: 0 0 0 3px rgba(83, 190, 137, 0.1);
 }
@@ -1825,7 +1964,8 @@ button.nav-item.active {
 .sidebar-compact .brand-copy,
 .sidebar-compact .nav-label,
 .sidebar-compact .nav-item > span:last-child,
-.sidebar-compact .sidebar-foot span:last-child {
+.sidebar-compact .sidebar-foot-status > span:last-child,
+.sidebar-compact .sidebar-orb-label {
   display: none;
 }
 
@@ -1840,9 +1980,17 @@ button.nav-item.active {
 }
 
 .sidebar-compact .sidebar-foot {
+  justify-items: center;
   justify-content: center;
   padding-right: 0;
   padding-left: 0;
+}
+
+.sidebar-compact .sidebar-orb-button {
+  width: 34px;
+  height: 34px;
+  justify-content: center;
+  padding: 0;
 }
 
 .nav-tooltip {

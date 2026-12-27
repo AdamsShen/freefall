@@ -62,6 +62,7 @@ test("required settings and feature areas are covered", () => {
     "planningModel.provider.gemini",
     "planningModel.provider.deepseek",
     "planningModel.provider.local",
+    "planningModel.provider.magpie",
     "planningModel.provider.demo",
     "planningModel.key.label",
     "planningModel.help",
@@ -161,6 +162,24 @@ test("planner readiness uses loopback discovery and exposes a direct recovery ac
   assert.match(rust, /effective_planner_mode\(planner,\s*&settings\.mode\)/);
   assert.match(rust, /Demo is offline and cannot start Live/);
   assert.match(rust, /model_readiness_check,\s*\n\s*register|model_readiness_check,[\s\S]{0,180}save_model_settings/);
+});
+
+test("Magpie becomes the visible planning choice and triggers one managed brain restart", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const catalog = fs.readFileSync(path.join(__dirname, "i18n-catalog.js"), "utf8");
+  assert.match(html, /<option value="magpie" hidden data-i18n="planningModel\.provider\.magpie"/);
+  assert.match(rust, /configure_magpie\([\s\S]{0,300}model_settings[\s\S]{0,120}\.select\(ModelProvider::Magpie\.as_str\(\)/);
+  assert.match(rust, /configure_magpie[\s\S]{0,700}restart_brain_for_runtime_settings\(&state\)/);
+  assert.match(rust, /configured\.restart_required = !applied/);
+  assert.match(rust, /ModelProvider::Magpie => recipients\.push\("planner:magpie"/);
+  assert.match(rust, /migrate_saved_magpie_selection[\s\S]{0,240}model_service::saved_selection\(\)/);
+  assert.match(app, /"planner:magpie": "disclosure\.recipient\.planner\.magpie"/);
+  assert.match(app, /restarted: result\.restart_required === false/);
+  assert.match(app, /await refreshPlanningModelSettings\(true\)/);
+  assert.match(catalog, /"models\.configured": "已应用 \{model\}，本机 brain 已重启"/);
+  assert.match(catalog, /"models\.configuredPendingRestart"/);
 });
 
 test("a pasted planner key is checked before save and a refusal does not replace the stored key", () => {
@@ -290,6 +309,78 @@ test("Live has one overlay switch on Home and mode changes reconnect without rep
   );
   assert.match(app, /async function setLiveEnabled\(enabled\)[\s\S]*?if \(enabled\)[\s\S]*?connectFromControls\(\)[\s\S]*?invoke\("live_start"\)/);
   assert.doesNotMatch(app, /buttons\.liveStart/);
+});
+
+test("work modes show the effective session and Drive revocation stops the active session", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const runtime = fs.readFileSync(path.join(__dirname, "..", "src", "runtime.rs"), "utf8");
+  const session = fs.readFileSync(path.join(__dirname, "..", "src", "session.rs"), "utf8");
+  const functionBody = (source, name) =>
+    source.match(new RegExp(`fn ${name}[\\s\\S]*?\\n}\\n`))?.[0] ?? "";
+
+  assert.match(runtime, /pub session_mode: String/);
+  assert.match(runtime, /pub fn session_status_with_mode[\s\S]{0,320}mode: Some\(mode\.into\(\)\)/);
+  assert.match(
+    functionBody(rust, "connect_requested"),
+    /apply_effective_planner_mode\(planner,\s*settings\)/,
+  );
+  const restart = functionBody(rust, "restart_brain_for_runtime_settings");
+  assert.match(restart, /sync_saved_connection_mode\(state, planner, snapshot\.drive_consented\)/);
+  assert.match(restart, /reconnect_if_mode_changed\(state, &snapshot, connection\)/);
+  assert.match(restart, /planner != Some\(ModelProvider::Demo\)/);
+  const normalized = functionBody(rust, "normalized_connection_mode");
+  assert.match(normalized, /effective_planner_mode\(planner, &connection\.mode\)/);
+  assert.match(normalized, /mode == "drive" && !drive_consented/);
+  assert.match(normalized, /mode == "background" && connection\.private\.is_none\(\)/);
+  const connect = functionBody(rust, "connect_session");
+  assert.match(connect, /-> Result<AppSnapshot, String>/);
+  assert.match(connect, /let mode = effective_planner_mode\(planner,\s*&mode\)/);
+  assert.match(connect, /state\.controller\.snapshot\(\)/);
+  const denyDrive = functionBody(rust, "deny_drive_consent");
+  assert.match(denyDrive, /state\.session\.revoke_drive\(\)[\s\S]{0,180}state\.controller\.deny_drive_consent\(\)/);
+
+  assert.match(session, /RevokeDrive\s*\{[\s\S]{0,80}reply/);
+  assert.match(session, /pub fn revoke_drive\(&self\)[\s\S]{0,520}SessionCommand::RevokeDrive/);
+  assert.match(session, /fn revoke_drive\(&mut self\)[\s\S]{0,800}host\.stop\(\)[\s\S]{0,260}self\.disconnect_inner\(false\)/);
+  assert.match(session, /session_status_with_mode\(true,\s*mode\.as_str\(\), None\)/);
+  assert.match(session, /session_status_with_mode\(false,\s*Mode::DryRun\.as_str\(\), None\)/);
+
+  assert.match(app, /function syncAppliedSessionMode\(next\)[\s\S]{0,260}next\.sessionMode/);
+  assert.match(
+    app,
+    /let requestedSessionMode = null;[\s\S]*?function syncAppliedSessionMode\(next\)[\s\S]*?!requestedSessionMode \|\| requestedSessionMode === next\.sessionMode/,
+    "a pending Drive selection must survive snapshots until consent is handled",
+  );
+  assert.match(
+    app,
+    /requestedMode === "drive" && !snapshot\.driveConsented[\s\S]*?render\(snapshot\);[\s\S]*?return;/,
+    "the Drive authorization card must remain visible while the active session is still dry-run",
+  );
+  assert.match(app, /const applied = await invoke\("connect_session", settings\)/);
+  assert.match(app, /const effectiveMode = applied\?\.sessionMode \?\? settings\.mode/);
+  assert.match(app, /requestedSessionMode = null;[\s\S]{0,100}buttons\.sessionMode\.value = appliedSessionMode/);
+  assert.match(app, /buttons\.sessionMode\.value = appliedSessionMode/);
+  assert.match(
+    app,
+    /requestedMode === "drive" && !snapshot\.driveConsented[\s\S]{0,220}planningModelStatus\?\.provider !== "demo"/,
+  );
+  assert.match(
+    app,
+    /byId\("private-target"\)\.addEventListener\("change",[\s\S]{0,180}changeSessionMode\(\)/,
+  );
+  const driveDeny = app.match(/buttons\.driveDeny\.addEventListener\("click"[\s\S]*?\n\}\);/)?.[0] ?? "";
+  assert.match(driveDeny, /deny_drive_consent/);
+  assert.match(driveDeny, /snapshot\?\.sessionMode/);
+
+  assert.match(html, /id="private-target"[\s\S]{0,280}data-i18n="home\.connect\.targetHint"/);
+  assert.match(catalog.languages["zh-CN"]["home.connect.targetHint"], /所有模式/);
+  assert.match(catalog.languages["en-US"]["home.connect.targetHint"], /all modes/);
+  assert.match(rust, /ModelProvider::Demo => recipients\.push\("planner:demo"\.into\(\)\)/);
+  assert.match(app, /"planner:demo": "disclosure\.recipient\.planner\.demo"/);
+  assert.ok(catalog.languages["zh-CN"]["disclosure.recipient.planner.demo"]);
+  assert.ok(catalog.languages["en-US"]["disclosure.recipient.planner.demo"]);
 });
 
 test("Home exposes a visible stop control, transient answer actions, and recent tasks", () => {
@@ -457,8 +548,43 @@ test("automatic brain start is configurable without passing keys to external ser
   );
   assert.match(
     main,
-    /if !auto_start \{[\s\S]{0,700}brain_restart_skipped[\s\S]{0,300}return Ok\(\(\)\)/,
+    /if !auto_start \{[\s\S]{0,700}brain_restart_skipped[\s\S]{0,300}return Ok\(false\)/,
   );
+});
+
+test("system status restarts only a brain started and managed by Freefall", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const styles = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  const catalog = fs.readFileSync(path.join(__dirname, "i18n-catalog.js"), "utf8");
+  const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const service = fs.readFileSync(path.join(__dirname, "..", "src", "brain_service.rs"), "utf8");
+  assert.match(
+    html,
+    /id="brain-auto-start"[\s\S]{0,900}id="brain-runtime-panel"[\s\S]{0,900}id="brain-restart"/,
+  );
+  assert.equal((html.match(/id="brain-restart"/g) ?? []).length, 1);
+  assert.match(styles, /\.brain-runtime\s*\{[\s\S]{0,500}grid-column:\s*1\s*\/\s*-1/);
+  assert.match(app, /invoke\("brain_runtime_status_get"\)/);
+  assert.match(app, /invoke\("restart_local_brain"\)/);
+  assert.match(
+    app,
+    /!brainRuntimeStatus\.canRestart\s*\|\|\s*!brainAutoStart/,
+  );
+  assert.match(main, /fn restart_local_brain[\s\S]{0,700}!before\.can_restart/);
+  assert.match(
+    main,
+    /fn restart_local_brain[\s\S]{0,1200}restart_brain_for_runtime_settings\(&state\)/,
+  );
+  assert.match(main, /brain_runtime_status_get,\s*\n\s*restart_local_brain,/);
+  assert.match(
+    service,
+    /Listener::Freefall => BrainRuntimeStatus::running\(BrainRuntimeState::Reused, false\)/,
+  );
+  assert.match(service, /running\(BrainRuntimeState::Managed, true\)/);
+  assert.match(service, /running: None,[\s\S]{0,80}can_restart: false/);
+  assert.match(catalog, /"brainRestart\.autoStartOff"/);
+  assert.match(catalog, /"brainRestart\.state\.managed"/);
 });
 
 test("memory and per-app notes stay local by default and are wired into sessions", () => {
@@ -821,4 +947,137 @@ test("speech input can manage bundled on-device models and isolate cloud credent
     app,
     /(?:localStorage\.setItem|sessionStorage\.setItem)[^;\n]*(?:sttApiKey|apiKey)/i,
   );
+});
+
+test("floating orb state prioritizes confirmation, voice, Live, work, and reply safely", () => {
+  const orbState = require("./orb-state.js");
+  const base = {
+    connected: true,
+    consented: true,
+    pendingConfirm: null,
+    currentTask: null,
+    currentAnswer: null,
+    voiceInputActive: false,
+    orbVoiceDown: false,
+    hotkeyDown: false,
+    live: { phase: "off", userActive: false, agentActive: false },
+  };
+  assert.equal(orbState.classify(null), "offline");
+  assert.equal(orbState.classify({ ...base, connected: false }), "offline");
+  assert.equal(orbState.classify({ ...base, pendingConfirm: { id: "confirm-1" } }), "confirm");
+  assert.equal(
+    orbState.classify({ ...base, live: { ...base.live, phase: "awaiting_consent" } }),
+    "confirm",
+  );
+  assert.equal(orbState.classify({ ...base, orbVoiceDown: true }), "listening");
+  assert.equal(orbState.classify({ ...base, voiceInputActive: true }), "listening");
+  assert.equal(orbState.classify({ ...base, hotkeyDown: true }), "listening");
+  assert.equal(
+    orbState.classify({ ...base, currentTask: { state: "active" } }),
+    "working",
+  );
+  assert.equal(orbState.classify({ ...base, currentAnswer: "Done." }), "reply");
+  assert.equal(orbState.classify(base), "ready");
+  assert.equal(
+    orbState.classify({ ...base, live: { ...base.live, phase: "on", userActive: true } }),
+    "liveListening",
+  );
+  assert.equal(
+    orbState.classify({ ...base, live: { ...base.live, phase: "on", agentActive: true } }),
+    "liveSpeaking",
+  );
+  assert.equal(
+    orbState.classify({ ...base, live: { ...base.live, phase: "silent_observing" } }),
+    "live",
+  );
+  assert.equal(
+    orbState.classify({ ...base, live: { ...base.live, phase: "stopping" } }),
+    "ready",
+  );
+
+  for (const state of [
+    "offline",
+    "confirm",
+    "listening",
+    "working",
+    "reply",
+    "live",
+    "liveListening",
+    "liveSpeaking",
+    "ready",
+  ]) {
+    const key = orbState.messageKey(state);
+    assert.ok(catalog.languages["zh-CN"][key], `missing Chinese orb state ${key}`);
+    assert.ok(catalog.languages["en-US"][key], `missing English orb state ${key}`);
+  }
+});
+
+test("floating orb is transparent, single-circle, accessible, and wired through existing boundaries", () => {
+  const html = fs.readFileSync(path.join(__dirname, "orb.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "orb.css"), "utf8");
+  const orbJs = fs.readFileSync(path.join(__dirname, "orb.js"), "utf8");
+  const mainHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const rust = fs.readFileSync(path.join(__dirname, "..", "src", "compact_orb.rs"), "utf8");
+  const mainRust = fs.readFileSync(path.join(__dirname, "..", "src", "main.rs"), "utf8");
+  const capability = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "..", "capabilities", "default.json"), "utf8"),
+  );
+
+  assert.match(html, /<div[\s\S]*id="orb"[\s\S]*role="button"[\s\S]*tabindex="0"[\s\S]*aria-haspopup="menu"/);
+  const orbNode = html.match(/<div[\s\S]*?id="orb"[\s\S]*?>([\s\S]*?)<\/div>/)?.[1] ?? "";
+  assert.equal(orbNode.trim(), "", "the floating orb must not display text inside the circle");
+  assert.doesNotMatch(html, /<(?:span|p|label)[^>]*data-i18n/);
+  assert.match(css, /html,\s*body[\s\S]*background:\s*transparent/);
+  assert.match(css, /#orb\s*\{[\s\S]*border-radius:\s*50%/);
+  assert.match(css, /prefers-reduced-motion:\s*reduce/);
+
+  for (const command of [
+    "orb_toggle_voice",
+    "orb_context_menu",
+    "orb_start_drag",
+    "orb_restore_main",
+    "get_snapshot",
+  ]) {
+    assert.ok(orbJs.includes(`invoke("${command}"`), `orb must invoke ${command}`);
+  }
+  for (const key of [
+    "orb.menu.mode.dryRun",
+    "orb.menu.mode.guide",
+    "orb.menu.mode.drive",
+    "orb.menu.mode.background",
+    "orb.menu.live",
+    "orb.menu.stop",
+    "orb.menu.restore",
+    "orb.menu.quit",
+    "orb.error.notReady",
+    "orb.error.confirm",
+    "orb.error.liveActive",
+  ]) {
+    assert.ok(catalog.languages["zh-CN"][key], `missing Chinese orb key ${key}`);
+    assert.ok(catalog.languages["en-US"][key], `missing English orb key ${key}`);
+  }
+  assert.match(orbJs, /addEventListener\("contextmenu"/);
+  assert.match(orbJs, /addEventListener\("pointermove"/);
+  assert.match(orbJs, /event\.key === "Enter" \|\| event\.key === " "/);
+  assert.match(orbJs, /event\.key === "ContextMenu"/);
+  assert.match(orbJs, /freefall-language/);
+  assert.match(orbJs, /freefall-backend-event/);
+
+  assert.match(mainHtml, /id="minimize-to-orb"/);
+  assert.match(mainHtml, /data-i18n-attr="aria-label:orb\.minimize;title:orb\.minimize"/);
+  assert.match(app, /minimizeToOrb:\s*byId\("minimize-to-orb"\)/);
+  assert.match(app, /invoke\("minimize_to_orb"\)/);
+  assert.ok(capability.windows.includes("orb"));
+  assert.match(rust, /\.transparent\(true\)/);
+  assert.match(rust, /\.decorations\(false\)/);
+  assert.match(rust, /\.always_on_top\(true\)/);
+  assert.match(rust, /\.skip_taskbar\(true\)/);
+  assert.match(rust, /\.inner_size\(ORB_LOGICAL_SIZE, ORB_LOGICAL_SIZE\)/);
+  assert.match(rust, /clamp_position\(/);
+  assert.match(rust, /set_orb_voice\(/);
+  assert.match(rust, /start_live_request\(/);
+  assert.match(rust, /connect_session_request\(/);
+  assert.match(mainRust, /WindowEvent::Moved\(position\)/);
+  assert.match(mainRust, /schedule_save\(/);
 });
