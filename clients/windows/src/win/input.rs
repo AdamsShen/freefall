@@ -313,6 +313,10 @@ impl Input for WinInput {
         }
     }
 
+    fn open(&mut self, name: &str, mode: Mode) -> Result<&'static str, String> {
+        super::open::open(name, mode)
+    }
+
     fn held(&self) -> Vec<String> {
         self.held.names()
     }

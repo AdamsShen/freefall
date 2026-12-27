@@ -963,10 +963,9 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     let r = command(&mut brain, &mut c, open("Notepad", "background"));
     assert_eq!(r[0]["error"], json!("off_target_app"));
     let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
-    assert_eq!(
-        r[0]["error"],
-        json!("bad_command: this client cannot open apps or folders yet")
-    );
+    assert_eq!(r[0]["ok"], json!(true));
+    assert_eq!(r[0]["observed"], json!({"via": "shell"}));
+    assert_eq!(h.opened.borrow().as_slice(), &[(Mode::Background, "fixtureapp.exe".to_string())]);
     assert!(h.posted.borrow().is_empty());
 }
 

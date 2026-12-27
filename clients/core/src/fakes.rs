@@ -130,6 +130,7 @@ impl Accessibility for FakeAccessibility {
 #[derive(Default)]
 pub struct FakeInput {
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
+    pub opened: Rc<RefCell<Vec<(Mode, String)>>>,
     pub held: Rc<RefCell<Held>>,
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -164,6 +165,14 @@ impl Input for FakeInput {
         } else {
             "hid-events"
         })
+    }
+    fn open(&mut self, name: &str, mode: Mode) -> Result<&'static str, String> {
+        assert!(
+            !mode.posts_nothing(),
+            "dry-run and guide must never reach an input backend"
+        );
+        self.opened.borrow_mut().push((mode, name.to_string()));
+        Ok("shell")
     }
     fn held(&self) -> Vec<String> {
         self.held.borrow().names()
@@ -208,6 +217,7 @@ pub struct FakeHandles {
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub ax_fail: Rc<RefCell<Option<String>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
+    pub opened: Rc<RefCell<Vec<(Mode, String)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
@@ -241,6 +251,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         ax_reads: ax.reads.clone(),
         ax_fail: ax.fail.clone(),
         posted: input.posted.clone(),
+        opened: input.opened.clone(),
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
