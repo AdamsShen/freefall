@@ -286,6 +286,10 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn copy_picture(&mut self, png: &[u8]) -> Result<&'static str, String> {
+        super::clipboard::copy_png(png)?;
+        Ok("clipboard")
+    }
     fn name(&self) -> &'static str {
         "win32"
     }

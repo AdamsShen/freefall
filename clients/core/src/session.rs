@@ -850,6 +850,30 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             return self.open(target);
         }
+        if let Line::CopyRegion { .. } = &line {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let image = c.image.as_ref().ok_or("clipboard_missing_image")?;
+            if image.png.is_empty() || image.png.len() > 16 * 1024 * 1024 {
+                return Err("clipboard_invalid_image".into());
+            }
+            // The brain states the size of the crop it cut. A picture that
+            // claims a size no clipboard should hold is refused before it is
+            // decoded, so a lying `width`/`height` cannot make the client
+            // allocate an enormous bitmap.
+            if let Some(dimensions) = image.width.zip(image.height)
+                && (dimensions.0 == 0 || dimensions.1 == 0 || dimensions.0 > 8192 || dimensions.1 > 8192)
+            {
+                return Err("clipboard_invalid_image".into());
+            }
+            let png = STANDARD.decode(&image.png).map_err(|_| "clipboard_invalid_image")?;
+            if png.len() > 12 * 1024 * 1024 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err("clipboard_invalid_image".into());
+            }
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": ["copy"], "copied": "picture" }));
+            }
+            return self.b.input.copy_picture(&png).map(|via| json!({ "via": via, "copied": "picture" }));
+        }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
             .frames

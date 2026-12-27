@@ -140,6 +140,13 @@ COPY_COMMAND_LINE = (
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
 OPEN_COMMAND_LINE = OPEN_APP_COMMAND_LINE + COPY_COMMAND_LINE
+# The Windows client writes the picture to the native clipboard too (WIC and
+# the Windows image clipboard), so it lists the same line. The paste hint
+# names the shortcut that is on this computer: ctrl+v, not cmd+v.
+WINDOWS_COPY_COMMAND_LINE = (
+    "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press ctrl+v)\n"
+)
+WINDOWS_OPEN_COMMAND_LINE = OPEN_APP_COMMAND_LINE + WINDOWS_COPY_COMMAND_LINE
 
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.

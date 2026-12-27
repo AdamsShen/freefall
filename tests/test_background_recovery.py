@@ -212,7 +212,9 @@ def test_recoverable_table_and_prompts():
     assert "Spotlight (cmd+space)" in app and "cmd+tab switches apps" not in app
     windows = system_prompt(platform="windows", app_client=True)
     assert 'open "Name"' in windows and "press win to open Start" not in windows
-    assert "copy X Y W H" not in windows
+    # The Windows client writes the picture to the native clipboard too, so it
+    # lists the same line; the paste hint names this computer's shortcut.
+    assert "copy X Y W H" in windows and "press ctrl+v" in windows
     assert system_prompt(platform="linux", app_client=True) == system_prompt(platform="linux")
     for platform in ("macos", "windows"):
         assert system_prompt(platform=platform, app_client=True, guide=True) == system_prompt(

@@ -20,6 +20,34 @@ const APP: TargetBinding = TargetBinding {
 };
 const T: Duration = Duration::from_millis(200);
 
+#[test]
+fn image_copy_obeys_mode_and_requires_the_brain_crop() {
+    for mode in [Mode::Drive, Mode::Background, Mode::DryRun, Mode::Guide] {
+        let (mut client, mut brain, h) = session_with(mode, true, |cfg| cfg.drive_consent = true);
+        let rows = command(&mut brain, &mut client, json!([
+            {"cmd_id":"copy", "line":"copy 0 0 16 16", "mode":mode, "image":{"png":"iVBORw0KGgo="}},
+            {"cmd_id":"missing", "line":"copy 0 0 16 16", "mode":mode},
+            {"cmd_id":"invalid", "line":"copy 0 0 16 16", "mode":mode, "image":{"png":"not-a-picture"}}
+        ]));
+        if mode == Mode::Guide {
+            assert_eq!(rows[0]["ok"], false);
+            assert!(h.pictures.borrow().is_empty());
+        } else if mode == Mode::DryRun {
+            assert_eq!(rows[0]["observed"]["via"], "dry-run");
+            assert!(h.pictures.borrow().is_empty());
+        } else {
+            assert_eq!(rows[0]["observed"]["via"], "clipboard");
+            assert_eq!(*h.pictures.borrow(), [b"\x89PNG\r\n\x1a\n".to_vec()]);
+            assert_eq!(rows[1]["error"], "clipboard_missing_image");
+        }
+        if mode != Mode::Guide {
+            assert_eq!(rows[1]["error"], "clipboard_missing_image");
+            assert_eq!(rows[2]["error"], "clipboard_invalid_image");
+        }
+        assert!(h.posted.borrow().is_empty());
+    }
+}
+
 struct Brain(MemTransport);
 
 impl Brain {

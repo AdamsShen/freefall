@@ -129,6 +129,7 @@ impl Accessibility for FakeAccessibility {
 /// that Windows cuts short; the fake then releases, as a real backend must.
 #[derive(Default)]
 pub struct FakeInput {
+    pub pictures: Rc<RefCell<Vec<Vec<u8>>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub opened: Rc<RefCell<Vec<(Mode, String)>>>,
     pub held: Rc<RefCell<Held>>,
@@ -138,6 +139,10 @@ pub struct FakeInput {
 }
 
 impl Input for FakeInput {
+    fn copy_picture(&mut self, png: &[u8]) -> Result<&'static str, String> {
+        self.pictures.borrow_mut().push(png.to_vec());
+        Ok("clipboard")
+    }
     fn name(&self) -> &'static str {
         "fake"
     }
@@ -211,6 +216,7 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub pictures: Rc<RefCell<Vec<Vec<u8>>>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
@@ -245,6 +251,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
+        pictures: input.pictures.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),

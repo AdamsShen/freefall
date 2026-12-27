@@ -83,6 +83,10 @@ pub trait Input {
     fn open(&mut self, _name: &str, _mode: Mode) -> Result<&'static str, String> {
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
+    /// Write the brain-cropped PNG to the native image clipboard. No capture.
+    fn copy_picture(&mut self, _png: &[u8]) -> Result<&'static str, String> {
+        Err("clipboard_unavailable".into())
+    }
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.

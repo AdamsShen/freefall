@@ -15,11 +15,8 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! The Windows app consumes `Show` lines through its native overlay. Headless
+//! clients only advertise capabilities supported by their actual frontend.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -86,6 +83,7 @@ pub enum Line {
     Open {
         target: String,
     },
+    CopyRegion { x: i64, y: i64, w: i64, h: i64 },
     /// say, done, note, task, inspect, point: nothing is posted.
     NoInput {
         verb: String,
@@ -364,6 +362,13 @@ pub fn parse(line: &str) -> Result<Line, String> {
             ms if (0..=MAX_WAIT_MS as i64).contains(&ms) => Line::Wait { ms: ms as u64 },
             _ => return Err("wait out of range".into()),
         },
+        "copy" => {
+            let (x, y, w, h) = (int(toks.next())?, int(toks.next())?, int(toks.next())?, int(toks.next())?);
+            if x < 0 || y < 0 || w < 8 || h < 8 || toks.next().is_some() {
+                return Err("copy needs nonnegative X Y and W H of at least 8".into());
+            }
+            Line::CopyRegion { x, y, w, h }
+        }
         "open" => {
             let target = unquote(quoted)?;
             if target.trim().is_empty()
@@ -408,6 +413,15 @@ fn element(verb: &str, right: bool, rest: &str) -> Result<Line, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_regions_are_acting_lines_with_bounded_dimensions() {
+        assert_eq!(parse("copy 10 20 30 40").unwrap(), Line::CopyRegion { x: 10, y: 20, w: 30, h: 40 });
+        assert!(parse("copy 0 0 8 8").unwrap().posts_input());
+        for line in ["copy -1 0 8 8", "copy 0 0 7 8", "copy 0 0 8 7", "copy 0 0 8", "copy 0 0 8 8 extra"] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+    }
 
     #[test]
     fn parses_the_demo_script_and_elements() {

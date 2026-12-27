@@ -808,6 +808,7 @@ dependencies = [
 name = "freefall-client-core"
 version = "0.3.1"
 dependencies = [
+ "base64 0.23.1",
  "freefall-protocol",
  "getrandom 0.4.4",
  "serde",
