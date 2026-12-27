@@ -80,6 +80,11 @@ pub enum Decision {
     KillAll,
 }
 
+/// Guide mode never acts. The `guide_mode` prefix is the one the brain
+/// recognizes (`src/freefall/server/session.py`), so the refusal reaches
+/// the user as "Guide mode never acts" and not as a protocol error.
+pub const GUIDE_REFUSAL: &str = "guide_mode: Guide never acts; point, circle or say instead";
+
 #[derive(Debug, Clone, Default)]
 pub struct InputArbiter {
     pub kill: KillSwitch,
@@ -151,8 +156,10 @@ pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: boo
     match session_mode {
         Mode::DryRun => Ok(()),
         // Defense in depth: the brain never sends acting lines in guide, and
-        // the client refuses them anyway (like the Swift Executor).
-        Mode::Guide => Err("bad_command: guide mode never acts".into()),
+        // the client refuses them anyway (like the Swift Executor). The
+        // `guide_mode` prefix is the one the brain recognizes when it turns
+        // the refusal into "Guide mode never acts" for the user.
+        Mode::Guide => Err(GUIDE_REFUSAL.into()),
         Mode::Background if !bound => Err("no_target_app".into()),
         Mode::Background => Ok(()),
         Mode::Drive if !drive_consent => Err("bad_command: drive needs consent".into()),

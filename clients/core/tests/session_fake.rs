@@ -478,7 +478,12 @@ fn guide_mode_refuses_every_acting_command_and_posts_nothing() {
     );
     for res in &r[..6] {
         assert_eq!(res["ok"], json!(false), "{res}");
-        assert_eq!(res["error"], json!("bad_command: guide mode never acts"), "{res}");
+        // The `guide_mode` prefix is the one the brain recognizes, so the
+        // refusal reaches the user as "Guide mode never acts".
+        assert!(
+            res["error"].as_str().unwrap().starts_with("guide_mode:"),
+            "{res}"
+        );
     }
     assert_eq!(r[6]["observed"]["via"], json!("noop"), "say is not input");
     assert!(h.posted.borrow().is_empty(), "nothing posted in guide");
