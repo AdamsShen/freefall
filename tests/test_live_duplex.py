@@ -731,3 +731,125 @@ def test_windows_gemini_backend_uses_client_managed_barge_in():
     assert b.full_duplex is True
     assert setup["setup"]["realtimeInputConfig"]["activityHandling"] == "NO_INTERRUPTION"
     assert "inputAudioTranscription" in setup["setup"]
+
+
+@pytest.mark.parametrize(
+    ("reply", "utterance"),
+    [("这就帮你打开微信。", "打开 GitHub"), ("打开微信", "打开微博")],
+)
+def test_short_new_target_is_not_mistaken_for_chinese_playback_echo(reply, utterance):
+    async def run():
+        from freefall.live.base import LiveEvent
+
+        agent, s, _, _, _ = _duplex_agent()
+        try:
+            await agent._on_event(LiveEvent("transcript_out", text=reply))
+            await agent._on_event(LiveEvent("audio_out", audio=pcm(48000)))
+            await agent._on_event(LiveEvent("activity", active=True))
+            await agent._on_event(LiveEvent("transcript_in", text=utterance, final=True))
+            user_lines = [
+                c.kwargs["text"]
+                for c in s.emit.await_args_list
+                if c.args == ("live.transcript",) and c.kwargs.get("role") == "user"
+            ]
+            assert user_lines == [utterance]
+            assert agent.metrics.echo_suppressed == 0
+            assert agent.metrics.barge_ins == 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_user_can_repeat_a_command_once_playback_and_echo_tail_end():
+    async def run():
+        from freefall.live.base import LiveEvent
+        from freefall.live.agent import ECHO_TAIL_S
+
+        agent, s, _, _, _ = _duplex_agent()
+        try:
+            await agent._on_event(LiveEvent("transcript_out", text="打开微信"))
+            # Audio has finished, but its transcript is still in the six-second history.
+            agent.playing_until = s.clock.now() - ECHO_TAIL_S - 0.01
+            await agent._on_event(LiveEvent("transcript_in", text="打开微信", final=True))
+            user_lines = [
+                c.kwargs["text"]
+                for c in s.emit.await_args_list
+                if c.args == ("live.transcript",) and c.kwargs.get("role") == "user"
+            ]
+            assert user_lines == ["打开微信"]
+            assert agent.metrics.echo_suppressed == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("reply", "echoed"),
+    [
+        # The agent's own sentence heard again with a word or two lost by the
+        # speech recognizer. It is the agent's voice, not the user: it must
+        # not interrupt the agent's own work.
+        ("没问题，这就帮你打开微信。", "没问题，就帮你打开微。"),
+        ("没问题，这就帮你打开微信。", "没问题，这就帮你开微信"),
+        ("没问题，这就帮你打开微信。", "没问题这就帮你打开微信"),
+        ("没问题，这就帮你打开微信。", "好的没问题，这就帮你打开微信"),
+    ],
+)
+def test_a_truncated_echo_of_the_agents_own_sentence_is_still_an_echo(reply, echoed):
+    async def run():
+        from freefall.live.base import LiveEvent
+
+        agent, s, _, _, _ = _duplex_agent()
+        try:
+            await agent._on_event(LiveEvent("transcript_out", text=reply))
+            await agent._on_event(LiveEvent("audio_out", audio=pcm(48000)))
+            await agent._on_event(LiveEvent("activity", active=True))
+            await agent._on_event(LiveEvent("transcript_in", text=echoed, final=True))
+            user_lines = [
+                c.kwargs["text"]
+                for c in s.emit.await_args_list
+                if c.args == ("live.transcript",) and c.kwargs.get("role") == "user"
+            ]
+            assert user_lines == []
+            assert agent.metrics.echo_suppressed == 1
+            assert agent.metrics.barge_ins == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("reply", "utterance"),
+    [
+        # A short command that starts with the same words as the agent's
+        # sentence is the user speaking, not the agent's voice again.
+        ("没问题，这就帮你打开微信。", "打开微软"),
+        ("没问题，这就帮你打开微信。", "打开记事本"),
+        ("没问题，这就帮你打开微信。", "打开 Edge"),
+    ],
+)
+def test_a_short_command_inside_the_agents_words_is_not_an_echo(reply, utterance):
+    async def run():
+        from freefall.live.base import LiveEvent
+
+        agent, s, _, _, _ = _duplex_agent()
+        try:
+            await agent._on_event(LiveEvent("transcript_out", text=reply))
+            await agent._on_event(LiveEvent("audio_out", audio=pcm(48000)))
+            await agent._on_event(LiveEvent("activity", active=True))
+            await agent._on_event(LiveEvent("transcript_in", text=utterance, final=True))
+            user_lines = [
+                c.kwargs["text"]
+                for c in s.emit.await_args_list
+                if c.args == ("live.transcript",) and c.kwargs.get("role") == "user"
+            ]
+            assert user_lines == [utterance]
+            assert agent.metrics.echo_suppressed == 0
+            assert agent.metrics.barge_ins == 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

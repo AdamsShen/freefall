@@ -21,6 +21,7 @@ import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from io import BytesIO
 from typing import Any
 
@@ -72,6 +73,14 @@ HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 ECHO_MEMORY_S = 6.0
 ECHO_TAIL_S = 0.5
 ECHO_MIN_OVERLAP = 3
+# Two sentences heard again are the same when they read that alike.
+ECHO_RATIO = 0.85
+# A run of the same words inside what the microphone heard (the agent's
+# sentence heard again with a word or two lost): the run has to be long
+# enough and most of what was heard, or a short command ("打开微软") would
+# match the "打开微" of "打开微信" and be swallowed.
+ECHO_MIN_BLOCK = 4
+ECHO_BLOCK_SHARE = 0.55
 # How long a user-activity signal heard during agent speech waits for the
 # first transcript words before it is trusted as a real barge-in.
 BARGE_CONFIRM_S = 0.45
@@ -81,18 +90,33 @@ def _echo_words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]", text.lower()))
 
 
+def _echo_normalized(text: str) -> str:
+    """The utterance as one comparable string: letters, digits and Chinese
+    characters, in order, without punctuation or spaces."""
+    return "".join(re.findall(r"[a-z0-9\u4e00-\u9fff]", text.lower()))
+
+
 def _echo_overlap(text: str, recent: list[str]) -> bool:
-    words = _echo_words(text)
-    if not words:
+    # Compare the ordered utterance, not a set of characters. "打开 GitHub"
+    # and "帮你打开微信" share 打/开 but name different actions; treating those
+    # two characters as a majority vote silently drops the user's correction.
+    normalized = _echo_normalized(text)
+    if not normalized:
         return False
     for prior in recent:
-        prior_words = _echo_words(prior)
-        shared = words & prior_words
-        if len(shared) >= ECHO_MIN_OVERLAP:
+        previous = _echo_normalized(prior)
+        if not previous:
+            continue
+        if len(normalized) >= ECHO_MIN_OVERLAP and normalized in previous:
             return True
-        if len(shared) >= 2 and (
-            len(shared) / len(words) >= 0.6 or len(shared) / max(1, len(prior_words)) >= 0.5
-        ):
+        matcher = SequenceMatcher(None, normalized, previous, autojunk=False)
+        if matcher.ratio() >= ECHO_RATIO:
+            return True
+        # The same sentence heard again with a word lost or added ("没问题，
+        # 这就帮你打开微信。" heard back as "没问题，就帮你打开微。"): one long
+        # run of the same words, and most of what was heard.
+        block = matcher.find_longest_match(0, len(normalized), 0, len(previous))
+        if block.size >= ECHO_MIN_BLOCK and block.size / len(normalized) >= ECHO_BLOCK_SHARE:
             return True
     return False
 
@@ -419,7 +443,7 @@ class LiveAgent:
         return self.speak and at <= self.playing_until + ECHO_TAIL_S
 
     def _is_echo(self, at: float, text: str) -> bool:
-        if not self._recent_agent_text:
+        if not self._agent_audible(at) or not self._recent_agent_text:
             return False
         self._recent_agent_text = deque(
             (t, v) for t, v in self._recent_agent_text if at - t <= ECHO_MEMORY_S
