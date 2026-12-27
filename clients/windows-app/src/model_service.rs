@@ -31,6 +31,12 @@ pub struct MagpieConfiguration {
     pub restart_required: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSelection {
+    pub gateway: String,
+    pub model: String,
+}
+
 pub fn inspect(gateway: &str) -> Result<MagpieModels, String> {
     let gateway = normalize_gateway(gateway)?;
     let http = parse_loopback_http(&gateway)?;
@@ -70,6 +76,11 @@ pub fn configure(gateway: &str, model: &str) -> Result<MagpieConfiguration, Stri
         provider,
         restart_required: true,
     })
+}
+
+pub fn saved_selection() -> Option<SavedSelection> {
+    let text = fs::read_to_string(config_path()).ok()?;
+    parse_saved_selection(&text)
 }
 
 fn valid_model(model: &str) -> bool {
@@ -249,6 +260,45 @@ fn update_brain_config(path: &Path, provider: &str, gateway: &str) -> Result<(),
     Ok(())
 }
 
+fn parse_saved_selection(input: &str) -> Option<SavedSelection> {
+    let mut section = "";
+    let mut provider = None;
+    let mut gateway = None;
+    for raw in input.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = &line[1..line.len() - 1];
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if section.is_empty() && key == "provider" {
+            provider = quoted_toml_value(value.trim());
+        } else if section == "base_urls" && key == "openai-compatible" {
+            gateway = quoted_toml_value(value.trim());
+        }
+    }
+    let model = provider?.strip_prefix("openai-compatible:")?.to_string();
+    if !valid_model(&model) {
+        return None;
+    }
+    let gateway = normalize_gateway(&gateway?).ok()?;
+    Some(SavedSelection { gateway, model })
+}
+
+fn quoted_toml_value(raw: &str) -> Option<String> {
+    if raw.starts_with('"') && raw.ends_with('"') {
+        serde_json::from_str(raw).ok()
+    } else {
+        None
+    }
+}
+
 fn update_toml(input: &str, provider: &str, gateway: &str) -> Result<String, String> {
     let newline = if input.contains("\r\n") { "\r\n" } else { "\n" };
     let trailing = input.ends_with('\n');
@@ -401,6 +451,30 @@ mod tests {
             updated,
             "provider = \"openai-compatible:codex/model\"\n\n[base_urls]\nopenai-compatible = \"http://127.0.0.1:3425/v1\"\n"
         );
+        assert_eq!(
+            parse_saved_selection(&updated),
+            Some(SavedSelection {
+                gateway: "http://127.0.0.1:3425/v1".into(),
+                model: "codex/model".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn selection_migration_only_accepts_a_loopback_openai_compatible_gateway() {
+        let local = "provider = \"openai-compatible:workbuddy/deepseek-v4.1-flash\"\n[base_urls]\nopenai-compatible = \"http://localhost:3425/v1/\"\n";
+        assert_eq!(
+            parse_saved_selection(local),
+            Some(SavedSelection {
+                gateway: "http://localhost:3425/v1".into(),
+                model: "workbuddy/deepseek-v4.1-flash".into(),
+            })
+        );
+        let remote = "provider = \"openai-compatible:workbuddy/model\"\n[base_urls]\nopenai-compatible = \"https://example.com/v1\"\n";
+        assert_eq!(parse_saved_selection(remote), None);
+        let cloud =
+            "provider = \"deepseek:deepseek-flash\"\n[base_urls]\nopenai-compatible = \"http://127.0.0.1:3425/v1\"\n";
+        assert_eq!(parse_saved_selection(cloud), None);
     }
 
     #[test]

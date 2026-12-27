@@ -101,6 +101,7 @@ fn target(provider: ModelProvider) -> &'static str {
         ModelProvider::Gemini => "Freefall/model-provider/gemini-api-key",
         ModelProvider::DeepSeek => "Freefall/model-provider/deepseek-api-key",
         ModelProvider::Local => "Freefall/model-provider/local-no-key",
+        ModelProvider::Magpie => "Freefall/model-provider/magpie-no-key",
         ModelProvider::Demo => "Freefall/model-provider/demo-no-key",
     }
 }

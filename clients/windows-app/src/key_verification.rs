@@ -39,7 +39,7 @@ pub fn route(provider: ModelProvider) -> Option<KeyCheckRoute> {
             KeyHeader::Gemini,
         ),
         ModelProvider::DeepSeek => ("https://api.deepseek.com/models", KeyHeader::Bearer),
-        ModelProvider::Local | ModelProvider::Demo => return None,
+        ModelProvider::Local | ModelProvider::Magpie | ModelProvider::Demo => return None,
     };
     Some(KeyCheckRoute { endpoint, header_kind })
 }

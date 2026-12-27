@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::owner::{self, Listener, Place};
 use freefall_client_core::transport;
+use serde::Serialize;
 
 pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(700);
@@ -68,6 +69,51 @@ pub struct EnsuredBrain {
     pub started_by_app: bool,
     pub moved: Option<String>,
     pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BrainRuntimeState {
+    Managed,
+    Reused,
+    Starting,
+    Stopped,
+    Conflict,
+    External,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrainRuntimeStatus {
+    pub state: BrainRuntimeState,
+    pub running: Option<bool>,
+    pub can_restart: bool,
+}
+
+impl BrainRuntimeStatus {
+    fn running(state: BrainRuntimeState, can_restart: bool) -> Self {
+        Self {
+            state,
+            running: Some(true),
+            can_restart,
+        }
+    }
+
+    fn not_running(state: BrainRuntimeState) -> Self {
+        Self {
+            state,
+            running: Some(false),
+            can_restart: false,
+        }
+    }
+
+    fn external() -> Self {
+        Self {
+            state: BrainRuntimeState::External,
+            running: None,
+            can_restart: false,
+        }
+    }
 }
 
 impl std::fmt::Debug for EnsuredBrain {
@@ -244,6 +290,34 @@ impl BrainManager {
 
     pub fn generation(&self) -> u64 {
         lock_unpoisoned(&self.state).generation
+    }
+
+    /// Describe the brain without changing it or exposing process details.
+    /// Only a child started and still managed by this app may be restarted.
+    pub fn runtime_status(&self, requested_url: &str) -> BrainRuntimeStatus {
+        let owned = {
+            let state = lock_unpoisoned(&self.state);
+            state
+                .process
+                .as_ref()
+                .map(|process| (process.clone(), state.actual_url.clone()))
+        };
+        if let Some((process, actual_url)) = owned {
+            let mut brain = lock_unpoisoned(&process);
+            if !brain.stopped {
+                if actual_url.is_none() {
+                    return BrainRuntimeStatus::not_running(BrainRuntimeState::Starting);
+                }
+                if brain.running_and_ready(self.options.probe_timeout) {
+                    return BrainRuntimeStatus::running(BrainRuntimeState::Managed, true);
+                }
+            }
+        }
+
+        let Some(addr) = local_endpoint(requested_url) else {
+            return BrainRuntimeStatus::external();
+        };
+        classify_unowned_listener(owner::listener(addr, self.options.probe_timeout))
     }
 
     fn ensure_locked(&self, requested_url: &str, extra_env: &[(String, String)]) -> Result<EnsuredBrain, String> {
@@ -494,6 +568,14 @@ impl BrainManager {
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default()
+    }
+}
+
+fn classify_unowned_listener(listener: Listener) -> BrainRuntimeStatus {
+    match listener {
+        Listener::Freefall => BrainRuntimeStatus::running(BrainRuntimeState::Reused, false),
+        Listener::Nothing => BrainRuntimeStatus::not_running(BrainRuntimeState::Stopped),
+        Listener::Other => BrainRuntimeStatus::not_running(BrainRuntimeState::Conflict),
     }
 }
 
@@ -1124,6 +1206,52 @@ mod tests {
     }
 
     #[test]
+    fn runtime_status_only_marks_an_owned_child_as_restartable() {
+        assert_eq!(
+            classify_unowned_listener(Listener::Freefall),
+            BrainRuntimeStatus {
+                state: BrainRuntimeState::Reused,
+                running: Some(true),
+                can_restart: false,
+            }
+        );
+        assert_eq!(
+            classify_unowned_listener(Listener::Nothing),
+            BrainRuntimeStatus {
+                state: BrainRuntimeState::Stopped,
+                running: Some(false),
+                can_restart: false,
+            }
+        );
+        assert_eq!(
+            classify_unowned_listener(Listener::Other),
+            BrainRuntimeStatus {
+                state: BrainRuntimeState::Conflict,
+                running: Some(false),
+                can_restart: false,
+            }
+        );
+
+        let manager = BrainManager::new(BrainLaunchOptions {
+            probe_timeout: Duration::from_millis(20),
+            ..BrainLaunchOptions::default()
+        });
+        let external = manager.runtime_status("wss://brain.example.test/v1/session");
+        assert_eq!(
+            external,
+            BrainRuntimeStatus {
+                state: BrainRuntimeState::External,
+                running: None,
+                can_restart: false,
+            }
+        );
+        let serialized = serde_json::to_value(external).unwrap();
+        assert_eq!(serialized["state"], "external");
+        assert!(serialized["running"].is_null());
+        assert_eq!(serialized["canRestart"], false);
+    }
+
+    #[test]
     #[ignore = "starts the repository's real Python brain"]
     fn starts_reuses_and_stops_only_the_brain_it_owns() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1141,6 +1269,14 @@ mod tests {
         let first = manager.ensure_with_env(&url, &first_env).unwrap();
         assert!(first.started_by_app);
         assert!(first.owner_token.as_deref().is_some_and(|token| token.len() == 64));
+        assert_eq!(
+            manager.runtime_status(&url),
+            BrainRuntimeStatus {
+                state: BrainRuntimeState::Managed,
+                running: Some(true),
+                can_restart: true,
+            }
+        );
         let second = manager.ensure_with_env(&url, &first_env).unwrap();
         assert_eq!(second.url, first.url);
         assert_eq!(second.owner_token, first.owner_token);
@@ -1149,9 +1285,11 @@ mod tests {
         assert!(restarted.started_by_app);
         assert_ne!(restarted.owner_token, first.owner_token);
         assert!(restarted.generation > first.generation);
+        assert_eq!(manager.runtime_status(&url).state, BrainRuntimeState::Managed);
         let addr = local_endpoint(&first.url).unwrap();
         assert_eq!(owner::listener(addr, Duration::from_millis(700)), Listener::Freefall);
         manager.stop();
         assert_ne!(owner::listener(addr, Duration::from_millis(300)), Listener::Freefall);
+        assert_eq!(manager.runtime_status(&url).state, BrainRuntimeState::Stopped);
     }
 }

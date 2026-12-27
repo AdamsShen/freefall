@@ -20,6 +20,7 @@ pub enum ModelProvider {
     Gemini,
     DeepSeek,
     Local,
+    Magpie,
     Demo,
 }
 
@@ -43,6 +44,7 @@ impl ModelProvider {
             "gemini" => Ok(Self::Gemini),
             "deepseek" => Ok(Self::DeepSeek),
             "local" | "ollama" => Ok(Self::Local),
+            "magpie" => Ok(Self::Magpie),
             "demo" | "fake" | "fake_demo" => Ok(Self::Demo),
             _ => Err("unknown model provider".into()),
         }
@@ -56,6 +58,7 @@ impl ModelProvider {
             Self::Gemini => "gemini",
             Self::DeepSeek => "deepseek",
             Self::Local => "local",
+            Self::Magpie => "magpie",
             Self::Demo => "demo",
         }
     }
@@ -63,6 +66,7 @@ impl ModelProvider {
     pub fn vendor(self) -> &'static str {
         match self {
             Self::Local => "ollama",
+            Self::Magpie => "openai-compatible",
             Self::Demo => "fake",
             other => other.as_str(),
         }
@@ -76,6 +80,7 @@ impl ModelProvider {
             Self::Gemini => "gemini-3.1-flash-lite",
             Self::DeepSeek => "deepseek-flash",
             Self::Local => "qwen3-vl:4b-instruct",
+            Self::Magpie => "",
             Self::Demo => "demo",
         }
     }
@@ -87,7 +92,7 @@ impl ModelProvider {
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
             Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
-            Self::Local | Self::Demo => None,
+            Self::Local | Self::Magpie | Self::Demo => None,
         }
     }
 }
@@ -270,6 +275,18 @@ mod tests {
         };
         assert_eq!(choice.spec(), "fake:demo");
         assert_eq!(ModelProvider::Demo.key_environment(), None);
+    }
+
+    #[test]
+    fn magpie_is_a_stored_local_gateway_without_an_api_key() {
+        let choice = ModelChoice {
+            provider: ModelProvider::Magpie,
+            model: "workbuddy/deepseek-v4.1-flash".into(),
+        };
+        assert_eq!(ModelProvider::parse("magpie").unwrap(), ModelProvider::Magpie);
+        assert_eq!(choice.spec(), "openai-compatible:workbuddy/deepseek-v4.1-flash");
+        assert_eq!(ModelProvider::Magpie.key_environment(), None);
+        assert!(!ModelProvider::ALL.contains(&ModelProvider::Magpie));
     }
 
     #[test]

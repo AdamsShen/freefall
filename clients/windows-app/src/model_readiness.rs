@@ -414,6 +414,29 @@ pub fn assess_model_readiness(
     if matches!(normalized.as_str(), "local" | "ollama") {
         return local_readiness(provider, model, ollama);
     }
+    if normalized == "magpie" {
+        return if model.is_empty() {
+            ModelReadiness::new(
+                provider,
+                model,
+                ModelReadinessStatus::MissingModel,
+                false,
+                false,
+                ModelReadinessAction::EnterModel,
+                None,
+            )
+        } else {
+            ModelReadiness::new(
+                provider,
+                model,
+                ModelReadinessStatus::Ready,
+                true,
+                true,
+                ModelReadinessAction::None,
+                None,
+            )
+        };
+    }
     if matches!(normalized.as_str(), "chatgpt" | "codex" | "chat_gpt") {
         return match chatgpt_probe {
             ChatGptPlanProbe::NotChecked => ModelReadiness::new(
@@ -750,6 +773,25 @@ mod tests {
 
         let no_model = assess_model_readiness("openai", "", true, None, ChatGptPlanProbe::NotChecked);
         assert_eq!(no_model.status, ModelReadinessStatus::MissingModel);
+    }
+
+    #[test]
+    fn magpie_readiness_requires_a_model_but_no_cloud_key() {
+        let ready = assess_model_readiness(
+            "magpie",
+            "workbuddy/deepseek-v4.1-flash",
+            false,
+            None,
+            ChatGptPlanProbe::NotChecked,
+        );
+        assert_eq!(ready.status, ModelReadinessStatus::Ready);
+        assert!(ready.ready);
+        assert!(ready.real_work);
+        assert_eq!(ready.action, ModelReadinessAction::None);
+
+        let missing = assess_model_readiness("magpie", "", true, None, ChatGptPlanProbe::NotChecked);
+        assert_eq!(missing.status, ModelReadinessStatus::MissingModel);
+        assert!(!missing.ready);
     }
 
     #[test]
