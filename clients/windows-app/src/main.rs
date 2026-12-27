@@ -64,6 +64,7 @@ mod model_settings;
 mod onboarding;
 #[cfg(windows)]
 mod overlay_native;
+mod permissions_store;
 mod privacy_policy;
 mod provider_health;
 mod rich_overlay;
@@ -111,6 +112,7 @@ struct AppState {
     session: SessionClient,
     annotation_path: PathBuf,
     consent_path: PathBuf,
+    permissions_path: PathBuf,
     brain: Arc<BrainManager>,
     brain_settings: Arc<BrainSettingsStore>,
     content_settings: Arc<ContentSettingsStore>,
@@ -502,6 +504,42 @@ fn refresh_data_disclosure(state: &AppState, include_live: bool) -> Result<AppSn
     state.controller.set_disclosure(recipients, accepted, covered)
 }
 
+fn apply_persisted_permissions(state: &AppState) -> Result<AppSnapshot, String> {
+    let settings = permissions_store::load(&state.permissions_path);
+    let recipients = current_disclosure_recipients(state, settings.live)?;
+    let accepted = consent_store::accepted_recipients(&state.consent_path);
+    let covered = consent_store::covers(&accepted, &recipients);
+    state
+        .controller
+        .set_permissions(settings, covered, recipients, accepted)
+}
+
+fn effective_permissions(
+    settings: permissions_store::PermissionSettings,
+    covered: bool,
+) -> permissions_store::PermissionSettings {
+    let screen_share = covered && settings.screen_share;
+    permissions_store::PermissionSettings {
+        configured: settings.configured,
+        screen_share,
+        microphone: covered && settings.microphone,
+        drive: screen_share && settings.drive,
+        live: screen_share && covered && settings.microphone && settings.live,
+    }
+}
+
+fn stop_permissions_if_running(state: &AppState) -> Result<(), String> {
+    let before = state.controller.snapshot()?;
+    if !matches!(before.live.phase, live::LivePhase::Off | live::LivePhase::Failed) {
+        stop_live_if_running(state)?;
+    }
+    if before.session_mode == "drive" {
+        state.session.revoke_drive()?;
+    }
+    let _ = state.session.disconnect();
+    Ok(())
+}
+
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     state.controller.snapshot()
@@ -857,14 +895,37 @@ fn approve_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
         return Err("compute the current data recipients before approving".into());
     }
     consent_store::accept(&state.consent_path, &current.disclosure_recipients)?;
-    state.controller.approve_consent()?;
+    let approved = state.controller.approve_consent()?;
+    persist_consent_approval(&state, &approved)?;
     let snapshot = refresh_data_disclosure(&state, false)?;
     spawn_auto_connect(state.inner().clone(), DEFAULT_BRAIN_URL.into());
     Ok(snapshot)
 }
 
+fn persist_consent_approval(state: &AppState, approved: &AppSnapshot) -> Result<(), String> {
+    let mut stored = permissions_store::load(&state.permissions_path);
+    let was_configured = stored.configured;
+    stored.configured = true;
+    stored.screen_share = true;
+    if !was_configured {
+        stored.microphone = true;
+        stored.drive = approved.drive_consented;
+        stored.live = approved.live_consented;
+    }
+    permissions_store::save(&state.permissions_path, stored)?;
+    Ok(())
+}
+
 #[tauri::command]
 fn deny_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    let _ = stop_permissions_if_running(&state);
+    let mut stored = permissions_store::load(&state.permissions_path);
+    if stored.configured {
+        stored.screen_share = false;
+        let _ = permissions_store::save(&state.permissions_path, stored);
+    } else {
+        let _ = permissions_store::clear(&state.permissions_path);
+    }
     state.controller.deny_consent()?;
     consent_store::clear(&state.consent_path)?;
     refresh_data_disclosure(&state, false)
@@ -877,13 +938,22 @@ fn request_drive_consent(state: State<'_, AppState>) -> Result<AppSnapshot, Stri
 
 #[tauri::command]
 fn approve_drive_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    state.controller.approve_drive_consent()
+    let snapshot = state.controller.approve_drive_consent()?;
+    if snapshot.drive_consented {
+        permissions_store::save(&state.permissions_path, snapshot.permissions)?;
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn deny_drive_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let revoke = state.session.revoke_drive();
     let denied = state.controller.deny_drive_consent();
+    let mut settings = permissions_store::load(&state.permissions_path);
+    if settings.configured {
+        settings.drive = false;
+        let _ = permissions_store::save(&state.permissions_path, settings);
+    }
     let planner = state.model_settings.selected().map(|choice| choice.provider);
     {
         let mut connection = state.last_connection.lock().unwrap_or_else(|error| error.into_inner());
@@ -945,6 +1015,9 @@ fn start_live_request(state: &AppState) -> Result<AppSnapshot, String> {
     if !disclosure.connected {
         return Err("connect to a brain first".into());
     }
+    if !disclosure.permissions.microphone {
+        return Err("enable microphone access in Permission settings before starting Live".into());
+    }
     let provider = state.live_settings.selected();
     if !live_credentials::has(provider) {
         return Err(format!(
@@ -999,6 +1072,9 @@ fn live_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     if !disclosure.connected {
         return Err("connect to a brain first".into());
     }
+    if !disclosure.permissions.microphone {
+        return Err("enable microphone access in Permission settings before starting Live".into());
+    }
     let provider = state.live_settings.selected();
     if !live_credentials::has(provider) {
         return Err(format!(
@@ -1007,6 +1083,18 @@ fn live_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
         ));
     }
     let snapshot = state.controller.live_consent()?;
+    if snapshot.live_consented {
+        let mut settings = permissions_store::load(&state.permissions_path);
+        if !settings.configured {
+            settings = snapshot.permissions;
+        }
+        settings.configured = true;
+        settings.live = true;
+        settings.microphone = true;
+        settings.screen_share = snapshot.screen_shared;
+        settings.drive = snapshot.drive_consented;
+        let _ = permissions_store::save(&state.permissions_path, settings);
+    }
     if let Err(error) = state
         .session
         .live_start(Some(provider.brain_spec().to_string()), snapshot.live.generation)
@@ -1022,8 +1110,61 @@ fn live_stop(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     state.controller.require_feature(|features| features.live_duplex)?;
     let before = state.controller.snapshot()?;
     let snapshot = state.controller.live_stop()?;
+    let mut settings = permissions_store::load(&state.permissions_path);
+    let mut snapshot = snapshot;
+    if settings.configured {
+        settings.live = false;
+        let _ = permissions_store::save(&state.permissions_path, settings);
+        snapshot = apply_persisted_permissions(&state)?;
+    }
     if live_stop_reaches_session(&before) {
         let _ = state.session.live_stop(snapshot.live.generation);
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn permissions_get(state: State<'_, AppState>) -> permissions_store::PermissionSettings {
+    permissions_store::load(&state.permissions_path)
+}
+
+#[tauri::command]
+fn save_permissions(
+    state: State<'_, AppState>,
+    mut settings: permissions_store::PermissionSettings,
+) -> Result<AppSnapshot, String> {
+    settings.configured = true;
+    let current = state.controller.snapshot()?;
+    let recipients = current_disclosure_recipients(&state, settings.live)?;
+    let accepted = consent_store::accepted_recipients(&state.consent_path);
+    let covered = consent_store::covers(&accepted, &recipients);
+    if !covered && (settings.screen_share || settings.microphone || settings.drive || settings.live) {
+        let _ = state
+            .controller
+            .set_disclosure(recipients.clone(), accepted.clone(), covered);
+        return Err("confirm the current data recipients before enabling persistent permissions".into());
+    }
+    let effective = effective_permissions(settings, covered);
+    if !effective.live {
+        let _ = stop_live_if_running(&state);
+    }
+    if !effective.drive && current.session_mode == "drive" {
+        state.session.revoke_drive()?;
+    }
+    if !effective.screen_share {
+        let _ = state.session.disconnect();
+    }
+    permissions_store::save(&state.permissions_path, settings)?;
+    let snapshot = state
+        .controller
+        .set_permissions(settings, covered, recipients, accepted)?;
+    if !effective.screen_share || !effective.drive {
+        let mut connection = state.last_connection.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(connection) = connection.as_mut() {
+            if connection.mode == "drive" {
+                connection.mode = "dry-run".into();
+            }
+        }
     }
     Ok(snapshot)
 }
@@ -2073,6 +2214,7 @@ fn initial_snapshot(webview2_version: Option<String>, features: FeatureFlags) ->
         drive_consent_required: false,
         drive_consented: false,
         live_consented: false,
+        permissions: permissions_store::PermissionSettings::default(),
         audio_status: None,
         phase: "starting".into(),
         webview2_version,
@@ -2712,6 +2854,8 @@ fn main() {
             request_consent,
             approve_consent,
             deny_consent,
+            permissions_get,
+            save_permissions,
             request_drive_consent,
             approve_drive_consent,
             deny_drive_consent,
@@ -2821,6 +2965,7 @@ fn main() {
                 session,
                 annotation_path,
                 consent_path,
+                permissions_path: permissions_store::default_path(),
                 brain: Arc::new(BrainManager::new(BrainLaunchOptions::default())),
                 brain_settings: Arc::new(BrainSettingsStore::load(BrainSettingsStore::default_path())),
                 content_settings,
@@ -2840,7 +2985,12 @@ fn main() {
                 orb_position: compact_orb::PositionStore::new(compact_orb::PositionStore::default_path()),
             };
             app.manage(app_state.clone());
-            if let Err(error) = refresh_data_disclosure(&app_state, false) {
+            let stored_permissions = permissions_store::load(&app_state.permissions_path);
+            if stored_permissions.configured {
+                if let Err(error) = apply_persisted_permissions(&app_state) {
+                    let _ = controller.log("permissions_restore_failed", error);
+                }
+            } else if let Err(error) = refresh_data_disclosure(&app_state, false) {
                 let _ = controller.log("disclosure_refresh_failed", error);
             }
             if !probe_run {
@@ -3482,6 +3632,125 @@ mod runtime_tests {
         assert!(changed.consent_required);
         assert_eq!(changed.disclosure_recipients, vec!["live:openai", "planner:google"]);
         assert_eq!(changed.disclosure_accepted_recipients, vec!["planner:google"]);
+        harness.finish();
+    }
+
+    #[test]
+    fn permissions_persist_until_disabled_and_require_recipient_coverage() {
+        let harness = Harness::new(FeatureFlags::default());
+        let recipients = vec!["planner:google".to_string()];
+        let accepted = vec!["planner:google".to_string()];
+        let pending = harness
+            .client
+            .set_permissions(
+                permissions_store::PermissionSettings {
+                    configured: true,
+                    screen_share: true,
+                    microphone: true,
+                    drive: true,
+                    live: true,
+                },
+                false,
+                recipients.clone(),
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(!pending.screen_shared);
+        assert!(pending.consent_required);
+        assert!(!pending.drive_consented);
+        assert!(!pending.live_consented);
+
+        let enabled = harness
+            .client
+            .set_permissions(
+                permissions_store::PermissionSettings {
+                    configured: true,
+                    screen_share: true,
+                    microphone: true,
+                    drive: true,
+                    live: true,
+                },
+                true,
+                recipients.clone(),
+                accepted.clone(),
+            )
+            .unwrap();
+        assert!(enabled.screen_shared);
+        assert!(enabled.drive_consented);
+        assert!(enabled.live_consented);
+
+        let disabled = harness
+            .client
+            .set_permissions(
+                permissions_store::PermissionSettings {
+                    configured: true,
+                    screen_share: false,
+                    microphone: true,
+                    drive: true,
+                    live: true,
+                },
+                true,
+                recipients,
+                accepted,
+            )
+            .unwrap();
+        assert!(!disabled.screen_shared);
+        assert!(!disabled.drive_consented);
+        assert!(!disabled.live_consented);
+        harness.finish();
+    }
+
+    #[test]
+    fn persistent_permissions_stay_off_until_reenabled_and_gate_voice_and_live() {
+        let harness = Harness::new(FeatureFlags::default());
+        let recipients = vec!["planner:google".to_string()];
+        let accepted = vec!["planner:google".to_string()];
+        let configured = permissions_store::PermissionSettings {
+            configured: true,
+            screen_share: true,
+            microphone: true,
+            drive: true,
+            live: true,
+        };
+        let enabled = harness
+            .client
+            .set_permissions(configured, true, recipients.clone(), accepted.clone())
+            .unwrap();
+        assert!(enabled.screen_shared);
+        assert!(enabled.live_consented);
+        harness.client.session_status(true, None).unwrap();
+        harness.client.voice_start().unwrap();
+        assert!(harness.client.snapshot().unwrap().voice_input_active);
+
+        let microphone_off = permissions_store::PermissionSettings {
+            microphone: false,
+            ..configured
+        };
+        let muted = harness
+            .client
+            .set_permissions(microphone_off, true, recipients.clone(), accepted.clone())
+            .unwrap();
+        assert!(muted.screen_shared);
+        assert!(!muted.voice_input_active);
+        assert!(!muted.live_consented);
+        assert!(harness.client.voice_start().is_err());
+
+        let screen_off = permissions_store::PermissionSettings {
+            configured: true,
+            screen_share: false,
+            microphone: true,
+            drive: true,
+            live: true,
+        };
+        let disabled = harness
+            .client
+            .set_permissions(screen_off, true, recipients.clone(), accepted.clone())
+            .unwrap();
+        assert!(!disabled.screen_shared);
+        let still_disabled = harness.client.set_disclosure(recipients, accepted, true).unwrap();
+        assert!(!still_disabled.screen_shared);
+        assert!(!still_disabled.drive_consented);
+        assert!(!still_disabled.live_consented);
         harness.finish();
     }
 
