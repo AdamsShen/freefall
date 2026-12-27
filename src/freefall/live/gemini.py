@@ -76,6 +76,10 @@ class GeminiLiveBackend:
         self.config = LiveSessionConfig(
             input_audio_transcription=True,
             silence_duration_ms=silence_ms,
+            # Echo of the agent's own speaker output reaches the mic. Do not
+            # let the server cancel generation on that activity; LiveAgent
+            # confirms genuine user speech first and then performs barge-in.
+            activity_handling="NO_INTERRUPTION",
             proactive_video=proactive_video,
             thinking_level=thinking_level,
             media_resolution=media_resolution,
@@ -98,6 +102,11 @@ class GeminiLiveBackend:
     @property
     def reconnects(self) -> int:
         return self.session.state.reconnect_count if self.session else 0
+
+    @property
+    def full_duplex(self) -> bool:
+        """Barge-in is client-managed so echoed speech cannot cut off a reply."""
+        return True
 
     @property
     def idle_s(self) -> float:

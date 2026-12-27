@@ -418,7 +418,7 @@ def test_a_client_other_than_the_app_gets_only_allowed_fallbacks(monkeypatch, ca
 # agent does both itself when the user starts talking (fake socket only).
 
 
-def _duplex_agent(model="gemini-live-duplex-1"):
+def _duplex_agent(model="gemini-live-duplex-1", *, slow=True):
     from contextlib import contextmanager
     from types import SimpleNamespace
 
@@ -434,7 +434,8 @@ def _duplex_agent(model="gemini-live-duplex-1"):
     async def live_act(lines):
         ran.append(lines)
         started.set()
-        await release.wait()  # a slow line: still running when the user talks
+        if slow:
+            await release.wait()  # a slow line: still running when the user talks
         return [f"{lines[-1]} (ok)"]
 
     @contextmanager
@@ -486,12 +487,18 @@ def test_duplex_talking_over_the_agent_drops_its_voice_at_once():
             _push(sock, VOICE)
             await _settle()
             assert s.emit_media.await_count == 1 and not _interrupts(s)
-            _push(sock, USER_TALKS)
+            _push(
+                sock,
+                USER_TALKS,
+                {"event_type": "output.transcript.delta", "transcript_id": "u2", "text": "Stop the music"},
+                {"event_type": "output.transcript.stop", "transcript_id": "u2"},
+            )
             await _settle()
-            # The client flushes queued voice on this, before any word is transcribed.
+            # Genuine words, distinct from the agent's speech, confirm barge-in.
             assert len(_interrupts(s)) == 1 and agent.metrics.interrupts == 1
-            calls = [c.args for c in s.emit.await_args_list]
-            assert calls.index(("live.activity",)) == len(calls) - 2  # interrupt first, then user activity
+            calls = s.emit.await_args_list
+            assert calls[0].args == ("live.activity",) and calls[0].kwargs.get("interrupted") is True
+            assert calls[1].args == ("live.activity",) and calls[1].kwargs.get("active") is True
         finally:
             await agent.close()
 
@@ -601,3 +608,126 @@ def test_gemini_live_1_keeps_the_servers_own_interrupts():
     live1, _ = backend(sock, model="gemini-live-1")
     duplex, _ = backend(FakeSocket())
     assert duplex.full_duplex is True and live1.full_duplex is False
+
+
+def test_user_activity_without_words_barges_in_after_confirm_window():
+    async def run():
+        from freefall.live.agent import LiveAgent
+
+        agent, s, sock, _, _ = _duplex_agent()
+        agent.barge_confirm_s = 0.05
+        await agent.start()
+        try:
+            _push(sock, VOICE, USER_TALKS)
+            await _settle(3)
+            assert not _interrupts(s)
+            await asyncio.sleep(0.08)
+            await _settle()
+            assert len(_interrupts(s)) == 1 and agent.metrics.interrupts == 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def _echo_transcript(text, tid="e1"):
+    return [
+        {"event_type": "output.transcript.start", "transcript_id": tid, "source": "user"},
+        {"event_type": "output.transcript.delta", "transcript_id": tid, "text": text},
+        {"event_type": "output.transcript.stop", "transcript_id": tid},
+    ]
+
+
+def test_chinese_echo_of_agent_voice_does_not_cancel_act():
+    """Windows is real: Gemini transcribes the agent's own Chinese reply as
+    the user. It must not cancel `act`, show as a user turn, or stop work."""
+    async def run():
+        agent, s, sock, started, ran = _duplex_agent(slow=False)
+        await agent.start()
+        try:
+            _push(
+                sock,
+                {"event_type": "output.transcript.start", "transcript_id": "m1", "source": "model"},
+                {"event_type": "output.transcript.delta", "transcript_id": "m1", "text": "没问题，这就帮你打开微信。"},
+                {"event_type": "output.transcript.stop", "transcript_id": "m1"},
+                VOICE,
+                {"event_type": "function_call", "call_id": "c1", "name": "act", "arguments": {"lines": ['click @"微信"', 'double @"微信"']}},
+            )
+            await asyncio.wait_for(started.wait(), 1)
+            _push(sock, *_echo_transcript("没问题，就帮你打开微。", tid="e1"))
+            await _settle()
+            assert agent.metrics.echo_suppressed >= 1
+            assert agent.metrics.interrupts == 0
+            assert not _interrupts(s)
+            assert not [c for c in s.emit.await_args_list if c.args == ("live.transcript",) and c.kwargs.get("role") == "user"]
+            assert _results(sock).get("c1") == {"ok": True, "done": ['click @"微信" (ok)', 'double @"微信" (ok)']}
+            assert agent.metrics.tool_calls_total == 1
+            assert agent.metrics.tool_calls_ok == 1 and agent.metrics.tool_calls_failed == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_echo_stop_word_does_not_stop_the_session():
+    async def run():
+        agent, s, sock, _, _ = _duplex_agent()
+        await agent.start()
+        try:
+            _push(
+                sock,
+                {"event_type": "output.transcript.start", "transcript_id": "m2", "source": "model"},
+                {"event_type": "output.transcript.delta", "transcript_id": "m2", "text": " Stop, I am here."},
+                {"event_type": "output.transcript.stop", "transcript_id": "m2"},
+                VOICE,
+            )
+            await _settle()
+            _push(sock, *_echo_transcript("Stop, I am here.", tid="e2"))
+            await _settle()
+            assert agent.metrics.echo_suppressed >= 1
+            assert not agent.heard_stop
+            s.stop.assert_not_awaited()
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_genuine_user_speech_still_interrupts_and_cancels_act():
+    async def run():
+        from freefall.live.agent import BARGED_IN
+
+        agent, s, sock, started, ran = _duplex_agent()
+        await agent.start()
+        try:
+            _push(
+                sock,
+                {"event_type": "output.transcript.start", "transcript_id": "m3", "source": "model"},
+                {"event_type": "output.transcript.delta", "transcript_id": "m3", "text": "让我看看桌面，找找微信在哪。"},
+                {"event_type": "output.transcript.stop", "transcript_id": "m3"},
+                VOICE,
+                {"event_type": "function_call", "call_id": "c2", "name": "act", "arguments": {"lines": ['click @"微信"']}},
+            )
+            await asyncio.wait_for(started.wait(), 1)
+            _push(sock, *_echo_transcript("不对，打开浏览器。", tid="e3"))
+            await _settle()
+            assert agent.metrics.echo_suppressed == 0
+            assert _results(sock)["c2"] == {"ok": False, "error": BARGED_IN}
+            assert ran == [['click @"微信"']]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_windows_gemini_backend_uses_client_managed_barge_in():
+    """The Bidi backend must not let echoed speaker audio cancel generation
+    server-side; it sends voice activity/transcripts for LiveAgent to verify."""
+    from freefall.live.gemini import GeminiLiveBackend
+    from freefall.providers.gemini_live import build_setup_message
+
+    b = GeminiLiveBackend(api_key="k")
+    setup = build_setup_message(b.model, b.config, system_instruction="sys", tools=TOOLS)
+    assert b.full_duplex is True
+    assert setup["setup"]["realtimeInputConfig"]["activityHandling"] == "NO_INTERRUPTION"
+    assert "inputAudioTranscription" in setup["setup"]

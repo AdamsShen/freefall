@@ -295,6 +295,7 @@ impl LiveSession {
             self.playback.invalidate();
             self.user_active = false;
             self.agent_active = false;
+            self.transcripts.clear();
             self.phase = if state.error.is_some() {
                 LivePhase::Failed
             } else {
@@ -364,6 +365,7 @@ impl LiveSession {
         self.phase = LivePhase::Stopping;
         self.user_active = false;
         self.agent_active = false;
+        self.transcripts.clear();
         StopPlan {
             block_new_input: true,
             mute_playback: true,
@@ -374,11 +376,13 @@ impl LiveSession {
 
     pub fn finish_stop(&mut self) {
         self.playback.invalidate();
+        self.transcripts.clear();
         self.phase = LivePhase::Off;
     }
 
     pub fn disconnected(&mut self, reason: impl Into<String>) {
         self.playback.invalidate();
+        self.transcripts.clear();
         self.phase = LivePhase::Failed;
         self.error = Some(reason.into());
         self.user_active = false;
@@ -547,5 +551,49 @@ mod tests {
             });
         }
         assert_eq!(live.ui().transcripts.len(), 100);
+    }
+
+    #[test]
+    fn stale_transcripts_are_cleared_when_live_stops_disconnects_or_turns_off() {
+        let mut live = LiveSession::default();
+        let line = |text: &str| LiveTranscript {
+            role: Speaker::Agent,
+            text: text.into(),
+            is_final: Some(true),
+        };
+        live.request_start(true);
+        live.apply_transcript(&line("没问题，这就帮你打开微信。"));
+        assert_eq!(live.ui().transcripts.len(), 1);
+        live.stop();
+        assert!(live.ui().transcripts.is_empty());
+
+        live.apply_brain_state(&LiveState {
+            on: true,
+            provider: None,
+            fps: None,
+            audio_rate: None,
+            error: None,
+        });
+        live.apply_transcript(&line("让我看看桌面。"));
+        live.disconnected("socket closed");
+        assert!(live.ui().transcripts.is_empty());
+
+        live.request_start(true);
+        live.apply_brain_state(&LiveState {
+            on: true,
+            provider: None,
+            fps: None,
+            audio_rate: None,
+            error: None,
+        });
+        live.apply_transcript(&line("旧的转录"));
+        live.apply_brain_state(&LiveState {
+            on: false,
+            provider: None,
+            fps: None,
+            audio_rate: None,
+            error: None,
+        });
+        assert!(live.ui().transcripts.is_empty());
     }
 }
