@@ -881,6 +881,7 @@ impl Worker {
             voice_available = snapshot.features.live_duplex
                 && snapshot.consented
                 && snapshot.connected
+                && snapshot.permissions.microphone
                 && matches!(
                     snapshot.live.phase,
                     crate::live::LivePhase::Off | crate::live::LivePhase::Failed

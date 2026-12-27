@@ -104,6 +104,7 @@ pub struct AppSnapshot {
     pub drive_consent_required: bool,
     pub drive_consented: bool,
     pub live_consented: bool,
+    pub permissions: crate::permissions_store::PermissionSettings,
     pub audio_status: Option<String>,
     pub phase: String,
     pub webview2_version: Option<String>,
@@ -184,6 +185,13 @@ enum RuntimeCommand {
         reply: SyncSender<Result<AppSnapshot, String>>,
     },
     DenyConsent {
+        reply: SyncSender<AppSnapshot>,
+    },
+    SetPermissions {
+        settings: crate::permissions_store::PermissionSettings,
+        disclosure_covered: bool,
+        disclosure_recipients: Vec<String>,
+        disclosure_accepted: Vec<String>,
         reply: SyncSender<AppSnapshot>,
     },
     SetDisclosure {
@@ -470,6 +478,22 @@ impl ControllerClient {
 
     pub fn deny_consent(&self) -> Result<AppSnapshot, String> {
         self.request_snapshot(|reply| RuntimeCommand::DenyConsent { reply })
+    }
+
+    pub fn set_permissions(
+        &self,
+        settings: crate::permissions_store::PermissionSettings,
+        disclosure_covered: bool,
+        disclosure_recipients: Vec<String>,
+        disclosure_accepted: Vec<String>,
+    ) -> Result<AppSnapshot, String> {
+        self.request_snapshot(|reply| RuntimeCommand::SetPermissions {
+            settings,
+            disclosure_covered,
+            disclosure_recipients,
+            disclosure_accepted,
+            reply,
+        })
     }
 
     pub fn set_disclosure(
@@ -1149,10 +1173,16 @@ fn run(
                     continue;
                 }
                 runtime.changed("consent_approved", |snapshot| {
+                    let previously_configured = snapshot.permissions.configured;
                     snapshot.consent_required = false;
                     snapshot.consented = true;
                     snapshot.screen_shared = true;
                     snapshot.phase = "shared".into();
+                    snapshot.permissions.screen_share = true;
+                    if !previously_configured {
+                        snapshot.permissions.configured = true;
+                        snapshot.permissions.microphone = true;
+                    }
                     true
                 });
                 crate::overlay_native::set_state("shared");
@@ -1163,6 +1193,9 @@ fn run(
             }
             RuntimeCommand::DenyConsent { reply } => {
                 runtime.stop_speech();
+                runtime.invalidate_audio();
+                runtime.stop_audio();
+                runtime.clear_voice_inputs("voice_input", true);
                 runtime.changed("consent_denied", |snapshot| {
                     let changed = snapshot.consent_required || snapshot.consented || snapshot.screen_shared;
                     snapshot.consent_required = false;
@@ -1170,10 +1203,88 @@ fn run(
                     snapshot.screen_shared = false;
                     snapshot.drive_consent_required = false;
                     snapshot.drive_consented = false;
+                    snapshot.live_consented = false;
                     snapshot.phase = "denied".into();
+                    if snapshot.permissions.configured {
+                        snapshot.permissions.screen_share = false;
+                    } else {
+                        snapshot.permissions = Default::default();
+                    }
                     changed
                 });
                 runtime.log.write("consent_denied", "screen_sent=false");
+                let _ = reply.send(runtime.snapshot.clone());
+            }
+            RuntimeCommand::SetPermissions {
+                settings,
+                disclosure_covered,
+                disclosure_recipients,
+                disclosure_accepted,
+                reply,
+            } => {
+                let effective = crate::permissions_store::PermissionSettings {
+                    configured: settings.configured,
+                    screen_share: disclosure_covered && settings.screen_share,
+                    microphone: disclosure_covered && settings.microphone,
+                    drive: disclosure_covered && settings.screen_share && settings.drive,
+                    live: disclosure_covered && settings.screen_share && settings.microphone && settings.live,
+                };
+                let previous = runtime.snapshot.permissions;
+                let was_screen_shared = runtime.snapshot.screen_shared;
+                if !effective.screen_share && (was_screen_shared || effective.microphone) {
+                    runtime.stop_speech();
+                    runtime.invalidate_audio();
+                    runtime.stop_audio();
+                    runtime.clear_voice_inputs("voice_input", true);
+                } else if !effective.microphone && previous.microphone {
+                    runtime.stop_speech();
+                    runtime.invalidate_audio();
+                    runtime.stop_audio();
+                    runtime.clear_voice_inputs("voice_input", true);
+                }
+                let live_phase = runtime.live.ui().phase;
+                if !effective.live
+                    && !matches!(live_phase, crate::live::LivePhase::Off | crate::live::LivePhase::Failed)
+                {
+                    let _plan = runtime.live.stop();
+                    runtime.invalidate_audio();
+                    runtime.stop_audio();
+                    runtime.publish_live("live_consent_revoked");
+                }
+                runtime.changed("permissions_updated", |snapshot| {
+                    snapshot.permissions = settings;
+                    snapshot.disclosure_recipients = disclosure_recipients.clone();
+                    snapshot.disclosure_accepted_recipients = disclosure_accepted.clone();
+                    snapshot.consented = effective.screen_share;
+                    snapshot.screen_shared = effective.screen_share;
+                    snapshot.consent_required = !disclosure_covered && settings.screen_share;
+                    snapshot.drive_consent_required = false;
+                    snapshot.drive_consented = effective.drive;
+                    snapshot.live_consented = effective.live;
+                    snapshot.phase = if effective.screen_share {
+                        "shared".into()
+                    } else if disclosure_covered {
+                        "denied".into()
+                    } else {
+                        "awaiting_consent".into()
+                    };
+                    settings != previous
+                        || snapshot.disclosure_recipients != disclosure_recipients
+                        || snapshot.disclosure_accepted_recipients != disclosure_accepted
+                        || was_screen_shared != effective.screen_share
+                });
+                crate::overlay_native::set_state(if effective.screen_share { "shared" } else { "denied" });
+                runtime.log.write(
+                    "permissions_updated",
+                    &format!(
+                        "screen={}; microphone={}; drive={}; live={}; disclosure_covered={}",
+                        effective.screen_share,
+                        effective.microphone,
+                        effective.drive,
+                        effective.live,
+                        disclosure_covered
+                    ),
+                );
                 let _ = reply.send(runtime.snapshot.clone());
             }
             RuntimeCommand::SetDisclosure {
@@ -1187,17 +1298,47 @@ fn run(
                 }
                 runtime.changed("data_disclosure", |snapshot| {
                     let was_accepted = snapshot.consented || snapshot.screen_shared;
-                    let changed = snapshot.disclosure_recipients != recipients
-                        || snapshot.disclosure_accepted_recipients != accepted
-                        || (!covered && was_accepted)
-                        || (covered && !was_accepted);
+                    let before = (
+                        snapshot.consented,
+                        snapshot.screen_shared,
+                        snapshot.consent_required,
+                        snapshot.drive_consented,
+                        snapshot.live_consented,
+                        snapshot.phase.clone(),
+                    );
+                    let changed_disclosure = snapshot.disclosure_recipients != recipients
+                        || snapshot.disclosure_accepted_recipients != accepted;
                     snapshot.disclosure_recipients = recipients.clone();
                     snapshot.disclosure_accepted_recipients = accepted.clone();
-                    if covered {
+                    if snapshot.permissions.configured {
+                        let screen = covered && snapshot.permissions.screen_share;
+                        let drive = screen && snapshot.permissions.drive;
+                        let live = screen && snapshot.permissions.microphone && snapshot.permissions.live;
+                        let pending_consent = !covered
+                            && (was_accepted || snapshot.permissions.screen_share || snapshot.consent_required);
+                        snapshot.consented = screen;
+                        snapshot.screen_shared = screen;
+                        snapshot.consent_required = pending_consent;
+                        snapshot.drive_consent_required = false;
+                        snapshot.drive_consented = drive;
+                        snapshot.live_consented = live;
+                        snapshot.phase = if screen {
+                            "shared".into()
+                        } else if pending_consent {
+                            "awaiting_consent".into()
+                        } else {
+                            "denied".into()
+                        };
+                    } else if covered {
                         snapshot.consented = true;
                         snapshot.screen_shared = true;
                         snapshot.consent_required = false;
+                        snapshot.drive_consent_required = false;
                         snapshot.phase = "shared".into();
+                        snapshot.permissions.screen_share = true;
+                        snapshot.permissions.microphone = true;
+                        snapshot.permissions.drive = snapshot.drive_consented;
+                        snapshot.permissions.live = snapshot.live_consented;
                     } else if was_accepted {
                         snapshot.consented = false;
                         snapshot.screen_shared = false;
@@ -1205,8 +1346,26 @@ fn run(
                         snapshot.drive_consent_required = false;
                         snapshot.drive_consented = false;
                         snapshot.phase = "awaiting_consent".into();
+                        snapshot.permissions.screen_share = false;
+                        snapshot.permissions.microphone = false;
+                        snapshot.permissions.drive = false;
+                        snapshot.permissions.live = snapshot.live_consented;
+                    } else {
+                        snapshot.permissions.screen_share = snapshot.screen_shared;
+                        snapshot.permissions.microphone = snapshot.consented;
+                        snapshot.permissions.drive = snapshot.drive_consented;
+                        snapshot.permissions.live = snapshot.live_consented;
                     }
-                    changed
+                    changed_disclosure
+                        || before
+                            != (
+                                snapshot.consented,
+                                snapshot.screen_shared,
+                                snapshot.consent_required,
+                                snapshot.drive_consented,
+                                snapshot.live_consented,
+                                snapshot.phase.clone(),
+                            )
                 });
                 let _ = reply.send(runtime.snapshot.clone());
             }
@@ -1234,8 +1393,16 @@ fn run(
                     continue;
                 }
                 runtime.changed("drive_consent_approved", |snapshot| {
+                    let previously_configured = snapshot.permissions.configured;
                     snapshot.drive_consent_required = false;
                     snapshot.drive_consented = true;
+                    snapshot.permissions.drive = true;
+                    if !previously_configured {
+                        snapshot.permissions.configured = true;
+                        snapshot.permissions.screen_share = snapshot.screen_shared;
+                        snapshot.permissions.microphone = snapshot.consented;
+                        snapshot.permissions.live = snapshot.live_consented;
+                    }
                     true
                 });
                 runtime.log.write("drive_consent_approved", "drive_enabled=true");
@@ -1246,6 +1413,7 @@ fn run(
                     let changed = snapshot.drive_consent_required || snapshot.drive_consented;
                     snapshot.drive_consent_required = false;
                     snapshot.drive_consented = false;
+                    snapshot.permissions.drive = false;
                     changed
                 });
                 runtime.log.write("drive_consent_denied", "drive_enabled=false");
@@ -1461,6 +1629,13 @@ fn run(
             }
             RuntimeCommand::LiveConsent { reply } => {
                 runtime.snapshot.live_consented = true;
+                runtime.snapshot.permissions.live = true;
+                runtime.snapshot.permissions.microphone = true;
+                if !runtime.snapshot.permissions.configured {
+                    runtime.snapshot.permissions.configured = true;
+                    runtime.snapshot.permissions.screen_share = runtime.snapshot.screen_shared;
+                    runtime.snapshot.permissions.drive = runtime.snapshot.drive_consented;
+                }
                 if runtime.live.grant_consent() {
                     runtime.publish_live("live_consent_granted");
                 } else {
@@ -1478,6 +1653,9 @@ fn run(
                 runtime.invalidate_audio();
                 runtime.stop_audio();
                 runtime.clear_voice_inputs("voice_input", true);
+                if !runtime.snapshot.permissions.configured {
+                    runtime.snapshot.permissions.live = false;
+                }
                 runtime.publish_live("live_stop_requested");
                 let _ = reply.send(runtime.snapshot.clone());
             }
@@ -1544,6 +1722,8 @@ fn run(
                     Err("feature is disabled".to_string())
                 } else if !runtime.snapshot.consented || !runtime.snapshot.connected {
                     Err("voice requires an approved connected session".to_string())
+                } else if !runtime.snapshot.permissions.microphone {
+                    Err("microphone permission is disabled in settings".to_string())
                 } else if !live_available {
                     Err("Live already owns the audio endpoints".to_string())
                 } else {
