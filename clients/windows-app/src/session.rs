@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use freefall_client_core::host::{Host, HostEvent, HostOptions};
 use freefall_client_core::protocol::Mode;
@@ -10,8 +12,11 @@ use freefall_windows::win;
 use freefall_windows::win::monitor::Monitor;
 use serde::Serialize;
 
+use crate::content_settings::ContentSettingsStore;
+use crate::memory_store::MemoryStore;
 use crate::rich_overlay::SavedOverlay;
-use crate::runtime::{ConfirmPrompt, ControllerClient};
+use crate::runtime::{AnswerInsertUi, ConfirmPrompt, ControllerClient};
+use crate::safety_settings::SafetySettingsStore;
 
 enum SessionCommand {
     Connect {
@@ -36,6 +41,9 @@ enum SessionCommand {
     LiveStop {
         generation: u64,
     },
+    InsertAnswer {
+        text: String,
+    },
     Confirm {
         id: String,
         approved: bool,
@@ -43,6 +51,12 @@ enum SessionCommand {
     DrawEvent {
         kind: String,
         ids: Vec<String>,
+    },
+    SetMemory {
+        text: String,
+    },
+    SetConfirmCountdown {
+        seconds: u8,
     },
     LessonPrevious,
     LessonNext,
@@ -135,6 +149,10 @@ impl SessionClient {
         self.send(SessionCommand::LiveStop { generation })
     }
 
+    pub fn insert_answer(&self, text: impl Into<String>) -> Result<(), String> {
+        self.send(SessionCommand::InsertAnswer { text: text.into() })
+    }
+
     pub fn confirm(&self, id: impl Into<String>, approved: bool) -> Result<(), String> {
         self.send(SessionCommand::Confirm {
             id: id.into(),
@@ -144,6 +162,14 @@ impl SessionClient {
 
     pub fn draw_event(&self, kind: impl Into<String>, ids: Vec<String>) -> Result<(), String> {
         self.send(SessionCommand::DrawEvent { kind: kind.into(), ids })
+    }
+
+    pub fn set_memory(&self, text: impl Into<String>) -> Result<(), String> {
+        self.send(SessionCommand::SetMemory { text: text.into() })
+    }
+
+    pub fn set_confirm_countdown(&self, seconds: u8) -> Result<(), String> {
+        self.send(SessionCommand::SetConfirmCountdown { seconds })
     }
 
     pub fn lesson_previous(&self) -> Result<(), String> {
@@ -178,11 +204,16 @@ pub struct SessionWorker {
 }
 
 impl SessionWorker {
-    pub fn start(controller: ControllerClient) -> Result<Self, String> {
+    pub fn start(
+        controller: ControllerClient,
+        memory: Arc<MemoryStore>,
+        content_settings: Arc<ContentSettingsStore>,
+        safety_settings: Arc<SafetySettingsStore>,
+    ) -> Result<Self, String> {
         let (commands, receiver) = mpsc::sync_channel(64);
         thread::Builder::new()
             .name("freefall-session".into())
-            .spawn(move || run(receiver, controller))
+            .spawn(move || run(receiver, controller, memory, content_settings, safety_settings))
             .map_err(|error| error.to_string())?;
         Ok(Self {
             client: SessionClient { commands },
@@ -208,6 +239,93 @@ struct Worker {
     last_password_check: Instant,
     password_mask_failed: bool,
     lesson: Lesson,
+    memory: Arc<MemoryStore>,
+    content_settings: Arc<ContentSettingsStore>,
+    safety_settings: Arc<SafetySettingsStore>,
+    remembered_task_ids: HashSet<String>,
+    insert: PendingInsert,
+    presented_confirm: Option<String>,
+}
+
+#[derive(Default)]
+struct PendingInsert {
+    active: bool,
+    command_id: Option<String>,
+    planned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertOutcome {
+    Planned,
+    Inserted,
+    Failed,
+}
+
+impl PendingInsert {
+    fn is_pending(&self) -> bool {
+        self.active
+    }
+
+    fn begin(&mut self) {
+        self.active = true;
+        self.command_id = None;
+        self.planned = false;
+    }
+
+    fn cancel(&mut self) {
+        self.active = false;
+        self.command_id = None;
+        self.planned = false;
+    }
+
+    fn observe(&mut self, event: &HostEvent) -> Option<InsertOutcome> {
+        if !self.is_pending() {
+            return None;
+        }
+        match event {
+            HostEvent::Commands(commands) if self.command_id.is_none() => {
+                if let Some(command) = commands
+                    .cmds
+                    .iter()
+                    .find(|command| command.line.trim_start().starts_with("type "))
+                {
+                    self.command_id = Some(command.cmd_id.clone());
+                    self.planned = command.mode == Some(Mode::DryRun);
+                }
+                None
+            }
+            HostEvent::CommandResult(result) if self.command_id.as_deref() == Some(result.cmd_id.as_str()) => {
+                let outcome = if !result.ok {
+                    InsertOutcome::Failed
+                } else if self.planned {
+                    InsertOutcome::Planned
+                } else {
+                    InsertOutcome::Inserted
+                };
+                self.cancel();
+                Some(outcome)
+            }
+            HostEvent::Error { code, .. } if code == "insert" => {
+                self.cancel();
+                Some(InsertOutcome::Failed)
+            }
+            HostEvent::Stopped => {
+                self.cancel();
+                Some(InsertOutcome::Failed)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<InsertOutcome> for AnswerInsertUi {
+    fn from(outcome: InsertOutcome) -> Self {
+        match outcome {
+            InsertOutcome::Planned => Self::Planned,
+            InsertOutcome::Inserted => Self::Inserted,
+            InsertOutcome::Failed => Self::Failed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -298,7 +416,13 @@ impl Lesson {
     }
 }
 
-fn run(commands: Receiver<SessionCommand>, controller: ControllerClient) {
+fn run(
+    commands: Receiver<SessionCommand>,
+    controller: ControllerClient,
+    memory: Arc<MemoryStore>,
+    content_settings: Arc<ContentSettingsStore>,
+    safety_settings: Arc<SafetySettingsStore>,
+) {
     let mut worker = Worker {
         controller,
         host: None,
@@ -313,6 +437,12 @@ fn run(commands: Receiver<SessionCommand>, controller: ControllerClient) {
         last_password_check: Instant::now(),
         password_mask_failed: false,
         lesson: Lesson::default(),
+        memory,
+        content_settings,
+        safety_settings,
+        remembered_task_ids: HashSet::new(),
+        insert: PendingInsert::default(),
+        presented_confirm: None,
     };
     loop {
         match commands.recv_timeout(Duration::from_millis(8)) {
@@ -324,14 +454,14 @@ fn run(commands: Receiver<SessionCommand>, controller: ControllerClient) {
                 resume_live,
                 reply,
             }) => {
-                worker.disconnect();
-                let mut result = worker.connect(&url, &mode, private, owner_token);
+                let reconnect_with_live = resume_live.is_some();
+                worker.disconnect_for_reconnect(reconnect_with_live);
+                let result = worker.connect(&url, &mode, private, owner_token);
                 if result.is_ok()
                     && let Some(provider) = resume_live
                     && let Err(error) = worker.resume_live(Some(provider))
                 {
                     let _ = worker.controller.live_disconnected(error.clone());
-                    result = Err(error);
                 }
                 if let Err(error) = &result {
                     let _ = worker.controller.session_status(false, Some(error.clone()));
@@ -376,11 +506,18 @@ fn run(commands: Receiver<SessionCommand>, controller: ControllerClient) {
                     let _ = host.live_stop_at(generation);
                 }
             }
+            Ok(SessionCommand::InsertAnswer { text }) => {
+                if worker.begin_insert(&text).is_err() {
+                    worker.insert.cancel();
+                    let _ = worker.controller.answer_insert_state(AnswerInsertUi::Failed);
+                }
+            }
             Ok(SessionCommand::Confirm { id, approved }) => {
                 if let Some(host) = worker.host.as_mut() {
                     let error = host.reply_confirm(&id, approved).err();
                     let _ = worker.controller.history_confirmation(&id);
                     let _ = worker.controller.set_confirm(None);
+                    worker.presented_confirm = None;
                     if let Some(error) = error {
                         let _ = worker.controller.session_status(true, Some(error));
                     }
@@ -394,9 +531,25 @@ fn run(commands: Receiver<SessionCommand>, controller: ControllerClient) {
                     host.invalidate_capture();
                 }
             }
+            Ok(SessionCommand::SetMemory { text }) => {
+                if let Some(host) = worker.host.as_mut()
+                    && let Err(error) = host.set_memory(&text)
+                {
+                    let _ = worker.controller.log("memory_sync_failed", error);
+                }
+            }
+            Ok(SessionCommand::SetConfirmCountdown { seconds }) => {
+                if let Some(host) = worker.host.as_mut() {
+                    host.set_confirm_countdown(f64::from(seconds));
+                }
+            }
             Ok(SessionCommand::LessonPrevious) => worker.move_lesson(-1),
             Ok(SessionCommand::LessonNext) => worker.move_lesson(1),
             Ok(SessionCommand::Stop) => {
+                if worker.insert.is_pending() {
+                    worker.insert.cancel();
+                    let _ = worker.controller.answer_insert_state(AnswerInsertUi::Failed);
+                }
                 worker.release_push_to_talk(false);
                 worker.live_audio_enabled = false;
                 if let Some(host) = worker.host.as_mut() {
@@ -426,6 +579,26 @@ fn run(commands: Receiver<SessionCommand>, controller: ControllerClient) {
 }
 
 impl Worker {
+    fn reconcile_presented_confirm(&mut self) {
+        if self.presented_confirm.is_some() && self.host.as_ref().and_then(|host| host.pending_confirm_id()).is_none() {
+            self.presented_confirm = None;
+            let _ = self.controller.set_confirm(None);
+        }
+    }
+
+    fn begin_insert(&mut self, text: &str) -> Result<(), String> {
+        if self.insert.is_pending() {
+            return Err("an insert is already in progress".into());
+        }
+        let host = self.host.as_mut().ok_or("not connected")?;
+        if !host.insert_answer(text)? {
+            return Err("there is nothing to insert".into());
+        }
+        self.insert.begin();
+        let _ = self.controller.answer_insert_state(AnswerInsertUi::Inserting);
+        Ok(())
+    }
+
     fn publish_lesson_ui(&self) {
         let _ = self.controller.teaching_ui(self.lesson.ui());
     }
@@ -546,13 +719,21 @@ impl Worker {
         options.allow_drive = mode == Mode::Drive && snapshot.drive_consented;
         options.draw = snapshot.features.rich_overlay;
         options.live = snapshot.features.live_duplex;
+        options.app_notes = self.content_settings.current().app_notes_enabled;
+        let safety = self.safety_settings.current();
+        options.confirmations = safety.confirm_risky;
+        options.confirm_countdown = f64::from(safety.countdown_s);
         self.overlay_enabled = snapshot.features.rich_overlay;
         self.private_mode = options.private.is_some();
         self.mode = mode;
+        self.insert.cancel();
+        let _ = self.controller.answer_insert_state(AnswerInsertUi::Idle);
         self.last_password_check = Instant::now();
         crate::overlay_native::clear_password_mask();
         let monitor = Monitor::start()?;
         let (mut host, initial) = Host::connect(options, backends, Box::new(move || monitor.drain()))?;
+        self.remembered_task_ids.clear();
+        self.sync_memory(&mut host);
         self.host = Some(host);
         let _ = self.controller.session_status(true, None);
         self.forward(initial);
@@ -560,14 +741,35 @@ impl Worker {
     }
 
     fn resume_live(&mut self, provider: Option<String>) -> Result<(), String> {
+        let snapshot = self.controller.snapshot()?;
+        if !snapshot.live_consented {
+            return Ok(());
+        }
         let snapshot = self.controller.live_start()?;
         let host = self.host.as_mut().ok_or("not connected")?;
         host.live_start_at(true, provider.as_deref(), snapshot.live.generation)
     }
 
     fn disconnect(&mut self) {
+        self.disconnect_inner(false);
+    }
+
+    fn disconnect_for_reconnect(&mut self, preserve_live: bool) {
+        let awaiting_consent = self
+            .controller
+            .snapshot()
+            .map(|snapshot| snapshot.live.phase == crate::live::LivePhase::AwaitingConsent)
+            .unwrap_or(false);
+        self.disconnect_inner(preserve_live || awaiting_consent);
+    }
+
+    fn disconnect_inner(&mut self, preserve_live: bool) {
+        if self.insert.is_pending() {
+            self.insert.cancel();
+            let _ = self.controller.answer_insert_state(AnswerInsertUi::Failed);
+        }
         self.release_push_to_talk(false);
-        let live_active = self.live_is_active();
+        let live_active = !preserve_live && self.live_is_active();
         if self.host.take().is_some() {
             if live_active {
                 let _ = self.controller.live_disconnected("session disconnected");
@@ -584,6 +786,8 @@ impl Worker {
         self.password_mask_failed = false;
         self.last_password_check = Instant::now();
         self.lesson.clear();
+        self.remembered_task_ids.clear();
+        self.presented_confirm = None;
         self.publish_lesson_ui();
         let _ = self.controller.session_status(false, None);
         let _ = self.controller.set_confirm(None);
@@ -595,9 +799,7 @@ impl Worker {
             .map(|snapshot| {
                 !matches!(
                     snapshot.live.phase,
-                    crate::live::LivePhase::Off
-                        | crate::live::LivePhase::Failed
-                        | crate::live::LivePhase::Stopping
+                    crate::live::LivePhase::Off | crate::live::LivePhase::Failed | crate::live::LivePhase::Stopping
                 )
             })
             .unwrap_or(false)
@@ -642,6 +844,10 @@ impl Worker {
             Ok(events) => self.forward(events),
             Err(error) => {
                 self.host = None;
+                if self.insert.is_pending() {
+                    self.insert.cancel();
+                    let _ = self.controller.answer_insert_state(AnswerInsertUi::Failed);
+                }
                 self.live_audio_enabled = false;
                 self.release_push_to_talk(false);
                 if self.live_is_active() {
@@ -651,6 +857,7 @@ impl Worker {
                 return;
             }
         }
+        self.reconcile_presented_confirm();
         self.sync_push_to_talk(hotkey_down && voice_available);
         if self.overlay_enabled {
             while let Some(action) = crate::overlay_native::take_action() {
@@ -811,6 +1018,10 @@ impl Worker {
     fn forward(&mut self, events: Vec<HostEvent>) {
         let mut overlay_changed = false;
         for event in events {
+            if let Some(outcome) = self.insert.observe(&event) {
+                let _ = self.controller.answer_insert_state(outcome.into());
+            }
+            self.remember_task(&event);
             match &event {
                 HostEvent::Connected { .. } => {
                     let _ = self.controller.session_status(true, None);
@@ -849,6 +1060,7 @@ impl Worker {
                     countdown_s,
                     ..
                 } => {
+                    self.presented_confirm = Some(id.clone());
                     let _ = self.controller.set_confirm(Some(ConfirmPrompt {
                         id: id.clone(),
                         summary: summary.clone(),
@@ -896,10 +1108,13 @@ impl Worker {
                         }
                     }
                 }
-                HostEvent::Error { message, .. } => {
+                HostEvent::Error { code, message } => {
                     let _ = self.controller.session_status(true, Some(message.clone()));
+                    let issue = crate::provider_health::classify(code, message);
+                    let _ = self.controller.provider_health(issue);
                 }
                 HostEvent::Stopped => {
+                    self.presented_confirm = None;
                     let _ = self.controller.set_confirm(None);
                     if self.live_is_active() {
                         let _ = self.controller.live_disconnected("user stopped the task");
@@ -914,6 +1129,60 @@ impl Worker {
         }
         if overlay_changed && let Some(host) = self.host.as_mut() {
             host.invalidate_capture();
+        }
+    }
+
+    fn sync_memory(&self, host: &mut Host<WsTransport>) {
+        let text = self.memory_context();
+        if let Err(error) = host.set_memory(&text) {
+            let _ = self.controller.log("memory_sync_failed", error);
+        }
+    }
+
+    fn memory_context(&self) -> String {
+        if self.content_settings.current().memory_enabled {
+            self.memory.context()
+        } else {
+            String::new()
+        }
+    }
+
+    fn remember_task(&mut self, event: &HostEvent) {
+        if !self.content_settings.current().memory_enabled {
+            return;
+        }
+        let HostEvent::Task {
+            task_id,
+            state,
+            title,
+            origin,
+            ..
+        } = event
+        else {
+            return;
+        };
+        if state != "active" || *origin != Some(freefall_protocol::TaskOrigin::User) {
+            return;
+        }
+        if !self.remembered_task_ids.insert(format!("{task_id:?}")) {
+            return;
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or_default();
+        match self.memory.record(title, now_ms) {
+            Ok(_) => {
+                let text = self.memory_context();
+                if let Some(host) = self.host.as_mut() {
+                    if let Err(error) = host.set_memory(&text) {
+                        let _ = self.controller.log("memory_sync_failed", error);
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = self.controller.log("memory_record_failed", error);
+            }
         }
     }
 }
@@ -941,6 +1210,84 @@ mod tests {
     use crate::runtime::{ControllerWorker, FeatureFlags, NoopEventSink};
     use crate::testing::{FakeAudioDevice, FakeClock};
 
+    fn insert_command(cmd_id: &str, line: &str, mode: Mode) -> HostEvent {
+        HostEvent::Commands(freefall_protocol::Commands {
+            cmds: vec![freefall_protocol::WireCommand {
+                cmd_id: cmd_id.into(),
+                line: line.into(),
+                seq: None,
+                frame_seq: None,
+                mode: Some(mode),
+                target: None,
+                element: None,
+                confirmed: None,
+            }],
+            frame_seq: None,
+        })
+    }
+
+    fn command_result(cmd_id: &str, ok: bool) -> HostEvent {
+        HostEvent::CommandResult(freefall_protocol::CommandResult {
+            cmd_id: cmd_id.into(),
+            ok,
+            at: 1.0,
+            error: (!ok).then(|| "failed".into()),
+            observed: None,
+        })
+    }
+
+    #[test]
+    fn insert_result_tracks_the_type_command_and_dry_run_mode() {
+        let mut pending = PendingInsert::default();
+        pending.begin();
+        assert_eq!(
+            pending.observe(&insert_command("other", "click \"Send\"", Mode::Drive)),
+            None
+        );
+        assert!(pending.is_pending());
+        assert_eq!(
+            pending.observe(&insert_command("insert-1", "type \"hello\"", Mode::DryRun)),
+            None
+        );
+        assert_eq!(
+            pending.observe(&command_result("insert-1", true)),
+            Some(InsertOutcome::Planned)
+        );
+        assert!(!pending.is_pending());
+
+        pending.begin();
+        let _ = pending.observe(&insert_command("insert-2", "type \"hello\"", Mode::Drive));
+        assert_eq!(
+            pending.observe(&command_result("insert-2", true)),
+            Some(InsertOutcome::Inserted)
+        );
+    }
+
+    #[test]
+    fn insert_fails_closed_on_error_failed_result_or_stop() {
+        let mut pending = PendingInsert::default();
+        pending.begin();
+        assert_eq!(
+            pending.observe(&HostEvent::Error {
+                code: "insert".into(),
+                message: "Insert did not run".into()
+            }),
+            Some(InsertOutcome::Failed)
+        );
+        assert!(!pending.is_pending());
+
+        pending.begin();
+        let _ = pending.observe(&insert_command("insert-3", "type \"hello\"", Mode::Drive));
+        assert_eq!(
+            pending.observe(&command_result("insert-3", false)),
+            Some(InsertOutcome::Failed)
+        );
+
+        pending.begin();
+        assert_eq!(pending.observe(&HostEvent::Stopped), Some(InsertOutcome::Failed));
+        assert!(!pending.is_pending());
+    }
+
     #[test]
     fn lesson_navigation_tracks_steps_and_boundaries() {
         let mut lesson = Lesson::default();
@@ -966,6 +1313,126 @@ mod tests {
         assert_eq!(lesson.ui().position, 1);
         lesson.clear();
         assert_eq!(lesson.ui(), TeachingUi::default());
+    }
+
+    #[test]
+    fn cleared_core_confirmation_removes_the_stale_ui_prompt() {
+        let directory = std::env::temp_dir().join(format!(
+            "freefall-confirm-cleanup-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let factory: AudioFactory = Arc::new(|| Ok(Box::new(FakeAudioDevice::default())));
+        let controller_worker = ControllerWorker::start(
+            crate::initial_snapshot(None, FeatureFlags::disabled()),
+            directory.join("controller.log"),
+            directory.join("history.json"),
+            Arc::new(FakeClock::new(10)),
+            Arc::new(NoopEventSink),
+            factory,
+        )
+        .unwrap();
+        let controller = controller_worker.client();
+        controller
+            .set_confirm(Some(ConfirmPrompt {
+                id: "confirm-1".into(),
+                summary: "type a test value".into(),
+                countdown_s: 10.0,
+            }))
+            .unwrap();
+        let mut worker = Worker {
+            controller: controller.clone(),
+            host: None,
+            live_audio_enabled: false,
+            push_to_talk: false,
+            voice_retry_after: Instant::now(),
+            voice_failure_reported: false,
+            overlay_enabled: false,
+            private_mode: false,
+            drawing_capture: Some(false),
+            mode: Mode::DryRun,
+            last_password_check: Instant::now(),
+            password_mask_failed: false,
+            lesson: Lesson::default(),
+            memory: Arc::new(MemoryStore::load(directory.join("memory.json"))),
+            content_settings: Arc::new(ContentSettingsStore::load(directory.join("content.json"))),
+            safety_settings: Arc::new(SafetySettingsStore::load(directory.join("safety.json"))),
+            remembered_task_ids: HashSet::new(),
+            insert: PendingInsert::default(),
+            presented_confirm: Some("confirm-1".into()),
+        };
+
+        assert!(controller.snapshot().unwrap().pending_confirm.is_some());
+        worker.reconcile_presented_confirm();
+        assert!(worker.presented_confirm.is_none());
+        assert!(controller.snapshot().unwrap().pending_confirm.is_none());
+
+        drop(worker);
+        controller_worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn resume_live_stays_fail_closed_until_session_consent_is_granted() {
+        let directory = std::env::temp_dir().join(format!(
+            "freefall-live-resume-consent-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let factory: AudioFactory = Arc::new(|| Ok(Box::new(FakeAudioDevice::default())));
+        let controller_worker = ControllerWorker::start(
+            crate::initial_snapshot(
+                None,
+                FeatureFlags {
+                    live_duplex: true,
+                    ..FeatureFlags::disabled()
+                },
+            ),
+            directory.join("controller.log"),
+            directory.join("history.json"),
+            Arc::new(FakeClock::new(10)),
+            Arc::new(NoopEventSink),
+            factory,
+        )
+        .unwrap();
+        let controller = controller_worker.client();
+        controller.request_consent().unwrap();
+        controller.approve_consent().unwrap();
+        // A separate Live consent gate is still outstanding.
+        controller.live_start().unwrap();
+        assert_eq!(
+            controller.snapshot().unwrap().live.phase,
+            crate::live::LivePhase::AwaitingConsent
+        );
+
+        let mut worker = Worker {
+            controller: controller.clone(),
+            host: None,
+            live_audio_enabled: false,
+            push_to_talk: false,
+            voice_retry_after: Instant::now(),
+            voice_failure_reported: false,
+            overlay_enabled: false,
+            private_mode: false,
+            drawing_capture: Some(false),
+            mode: Mode::DryRun,
+            last_password_check: Instant::now(),
+            password_mask_failed: false,
+            lesson: Lesson::default(),
+            memory: Arc::new(MemoryStore::load(directory.join("memory.json"))),
+            content_settings: Arc::new(ContentSettingsStore::load(directory.join("content.json"))),
+            safety_settings: Arc::new(SafetySettingsStore::load(directory.join("safety.json"))),
+            remembered_task_ids: HashSet::new(),
+            insert: PendingInsert::default(),
+            presented_confirm: None,
+        };
+        worker.resume_live(None).unwrap();
+        assert_eq!(
+            controller.snapshot().unwrap().live.phase,
+            crate::live::LivePhase::AwaitingConsent
+        );
+        controller_worker.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     struct FakeBrain {
@@ -1112,6 +1579,12 @@ mod tests {
             last_password_check: Instant::now(),
             password_mask_failed: false,
             lesson: Lesson::default(),
+            memory: Arc::new(MemoryStore::load(directory.join("memory.json"))),
+            content_settings: Arc::new(ContentSettingsStore::load(directory.join("content.json"))),
+            safety_settings: Arc::new(SafetySettingsStore::load(directory.join("safety.json"))),
+            remembered_task_ids: HashSet::new(),
+            insert: PendingInsert::default(),
+            presented_confirm: None,
         };
         worker.forward(initial);
 

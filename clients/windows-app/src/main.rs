@@ -1,47 +1,82 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
+use app_notes::AppNotesStore;
 use brain_service::{BrainLaunchOptions, BrainManager, EnsuredBrain};
+use brain_settings::{BrainRuntimeSettings, BrainSettingsStore};
+use content_settings::{ContentSettings, ContentSettingsStore};
+use diagnostic_report::ReportFacts;
 use history::{HistoryStore, ReplayRequest, TaskRecord};
 use live_credentials::LiveKeyStatus;
 use live_settings::{LiveProvider, LiveSettings};
+use local_stt::LocalSpeechManager;
+use memory_store::MemoryStore;
+use model_readiness::{ChatGptPlanProbe, ModelReadiness, OllamaDiscovery};
+use model_settings::{
+    BRAIN_PROVIDER_ENV, ModelChoice, ModelProvider, ModelProviderStatus, ModelSettings, ModelSettingsStatus,
+};
 use runtime::{
     AppSnapshot, BackendEvent, Clock, ControllerClient, ControllerWorker, EventSink, FeatureFlags, NoopEventSink,
     SystemClock,
 };
+use safety_settings::{SafetySettings, SafetySettingsStore};
 use session::SessionClient;
 use speech::SpeechSettings;
+use stt_settings::{SttKeyStatus, SttMode, SttProvider, SttSettings, SttSettingsStatus, SttSettingsStore};
 
 mod annotation_store;
+mod app_notes;
 mod audio;
 #[cfg(windows)]
 mod audio_win;
 mod brain_service;
+mod brain_settings;
+mod capability_readiness;
 mod consent_store;
+mod content_settings;
 mod credentials;
+mod diagnostic_report;
+mod emergency_stop;
 mod history;
 mod hotkey;
+mod key_verification;
 mod live;
 mod live_credentials;
 mod live_settings;
+mod local_stt;
+mod memory_store;
+mod model_credentials;
+mod model_readiness;
 #[cfg(windows)]
 mod model_service;
+mod model_settings;
+mod onboarding;
 #[cfg(windows)]
 mod overlay_native;
+mod privacy_policy;
+mod provider_health;
 mod rich_overlay;
 mod runtime;
+mod safety_settings;
 mod session;
+mod shortcuts;
 mod speech;
+mod startup_registration;
+mod stt_credentials;
+mod stt_settings;
 #[cfg(test)]
 mod testing;
+mod tray_presence;
 mod webview2;
 
 const HOTKEY: &str = "ctrl+shift+space";
@@ -55,6 +90,13 @@ struct ConnectionSettings {
     private: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelAvailabilityReport {
+    readiness: ModelReadiness,
+    ollama: Option<OllamaDiscovery>,
+}
+
 #[derive(Clone)]
 struct AppState {
     controller: ControllerClient,
@@ -62,7 +104,18 @@ struct AppState {
     annotation_path: PathBuf,
     consent_path: PathBuf,
     brain: Arc<BrainManager>,
+    brain_settings: Arc<BrainSettingsStore>,
+    content_settings: Arc<ContentSettingsStore>,
+    memory: Arc<MemoryStore>,
+    app_notes: Arc<AppNotesStore>,
+    safety_settings: Arc<SafetySettingsStore>,
+    log_path: PathBuf,
     live_settings: Arc<LiveSettings>,
+    model_settings: Arc<ModelSettings>,
+    stt_settings: Arc<SttSettingsStore>,
+    local_stt: Arc<LocalSpeechManager>,
+    shortcuts: Arc<shortcuts::ShortcutStore>,
+    onboarding: Arc<onboarding::OnboardingStore>,
     last_connection: Arc<Mutex<Option<ConnectionSettings>>>,
 }
 
@@ -75,7 +128,7 @@ impl EventSink for TauriEventSink {
 }
 
 fn ensure_owned_brain(state: &AppState, url: &str) -> Result<EnsuredBrain, String> {
-    let environment = live_credentials::runtime_environment();
+    let environment = brain_runtime_environment(state);
     let ensured = state.brain.ensure_with_env(url, &environment)?;
     let _ = state.controller.log(
         "brain_ready",
@@ -91,19 +144,45 @@ fn ensure_owned_brain(state: &AppState, url: &str) -> Result<EnsuredBrain, Strin
 
 fn connect_requested(
     state: &AppState,
-    settings: ConnectionSettings,
+    mut settings: ConnectionSettings,
     resume_live: Option<String>,
 ) -> Result<(), String> {
-    let ensured = ensure_owned_brain(state, &settings.url)?;
+    let planner = state.model_settings.selected().map(|choice| choice.provider);
+    let demo = planner == Some(ModelProvider::Demo);
+    if demo {
+        settings.mode = effective_planner_mode(planner, &settings.mode);
+    }
+    let ensured = if state.brain_settings.current().auto_start {
+        ensure_owned_brain(state, &settings.url)?
+    } else {
+        let _ = state
+            .controller
+            .log("brain_auto_start_disabled", "using an existing local brain");
+        EnsuredBrain {
+            url: settings.url.clone(),
+            owner_token: None,
+            started_by_app: false,
+            moved: None,
+            generation: 0,
+        }
+    };
     state.session.reconnect_with_owner(
         ensured.url,
         settings.mode.clone(),
         settings.private.clone(),
         ensured.owner_token,
-        resume_live,
+        if demo { None } else { resume_live },
     )?;
     *state.last_connection.lock().unwrap_or_else(|error| error.into_inner()) = Some(settings);
     Ok(())
+}
+
+fn effective_planner_mode(provider: Option<ModelProvider>, requested: &str) -> String {
+    if provider == Some(ModelProvider::Demo) && requested != "guide" {
+        "dry-run".into()
+    } else {
+        requested.to_string()
+    }
 }
 
 fn spawn_auto_connect(state: AppState, url: String) {
@@ -111,6 +190,7 @@ fn spawn_auto_connect(state: AppState, url: String) {
     if let Err(error) = thread::Builder::new()
         .name("freefall-startup-session".into())
         .spawn(move || {
+            let auto_start = thread_state.brain_settings.current().auto_start;
             let consented = thread_state
                 .controller
                 .snapshot()
@@ -126,8 +206,10 @@ fn spawn_auto_connect(state: AppState, url: String) {
                     },
                     None,
                 )
-            } else {
+            } else if auto_start {
                 ensure_owned_brain(&thread_state, &url).map(|_| ())
+            } else {
+                Ok(())
             };
             if let Err(error) = result {
                 let event = if consented {
@@ -155,15 +237,63 @@ fn stop_live_if_running(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-fn restart_brain_for_live_keys(state: &AppState) -> Result<(), String> {
+fn brain_runtime_environment(state: &AppState) -> Vec<(String, String)> {
+    let mut values = BTreeMap::new();
+    for (name, value) in live_credentials::runtime_environment() {
+        values.insert(name, value);
+    }
+    let stt = state.stt_settings.current();
+    for (name, value) in stt.runtime_environment() {
+        values.insert(name, value);
+    }
+    if let Some(provider) = stt.cloud_provider()
+        && let Some((name, value)) = stt_credentials::runtime_environment(provider)
+    {
+        values.insert(name, value);
+    }
+    if let Some(choice) = state.model_settings.selected() {
+        for (name, value) in model_credentials::runtime_environment(choice.provider) {
+            values.insert(name, value);
+        }
+        values.insert(BRAIN_PROVIDER_ENV.into(), choice.spec());
+    }
+    let supplied = values
+        .keys()
+        .filter(|name| name.ends_with("_API_KEY"))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",");
+    values.insert("FREEFALL_APP_KEYS".into(), supplied);
+    values.into_iter().collect()
+}
+
+fn restart_brain_for_runtime_settings(state: &AppState) -> Result<(), String> {
     let snapshot = state.controller.snapshot()?;
-    let resume_live = if live_mode_active(&snapshot) {
+    let wants_live = if should_resume_live(&snapshot) {
         let provider = state.live_settings.selected();
-        live_credentials::has(provider).then(|| provider.brain_spec().to_string())
+        live_credentials::has(provider)
+    } else {
+        false
+    };
+    let disclosure = refresh_data_disclosure(state, wants_live)?;
+    let resume_live = if disclosure.consented && wants_live {
+        Some(state.live_settings.selected().brain_spec().to_string())
     } else {
         None
     };
-    stop_live_if_running(state)?;
+    if !disclosure.consented {
+        let _ = state.session.disconnect();
+    }
+    let auto_start = state.brain_settings.current().auto_start;
+    if auto_start || !disclosure.consented {
+        stop_live_if_running(state)?;
+    }
+    if !auto_start {
+        let _ = state
+            .controller
+            .log("brain_restart_skipped", "automatic start is disabled");
+        return Ok(());
+    }
     let requested_url = state
         .last_connection
         .lock()
@@ -171,7 +301,7 @@ fn restart_brain_for_live_keys(state: &AppState) -> Result<(), String> {
         .as_ref()
         .map(|connection| connection.url.clone())
         .unwrap_or_else(|| DEFAULT_BRAIN_URL.into());
-    let environment = live_credentials::runtime_environment();
+    let environment = brain_runtime_environment(state);
     let ensured = state.brain.restart(&requested_url, &environment)?;
     let _ = state.controller.log(
         "brain_restart_for_keys",
@@ -189,7 +319,9 @@ fn restart_brain_for_live_keys(state: &AppState) -> Result<(), String> {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    if let Some(connection) = connection {
+    if disclosure.consented
+        && let Some(connection) = connection
+    {
         state.session.reconnect_with_owner(
             ensured.url,
             connection.mode,
@@ -209,9 +341,382 @@ fn provider_label(provider: LiveProvider) -> &'static str {
     }
 }
 
+fn planner_is_demo(state: &AppState) -> bool {
+    state
+        .model_settings
+        .selected()
+        .is_some_and(|choice| choice.provider == ModelProvider::Demo)
+}
+
+fn current_disclosure_recipients(state: &AppState, include_live: bool) -> Result<Vec<String>, String> {
+    let selected = state.model_settings.selected();
+    let planner = selected.as_ref().map(|choice| choice.provider).unwrap_or_default();
+    let mut recipients = Vec::new();
+    match planner {
+        ModelProvider::OpenRouter => {
+            recipients.push("planner:openrouter".into());
+            let model = selected
+                .as_ref()
+                .map(|choice| choice.model.to_ascii_lowercase())
+                .unwrap_or_default();
+            let upstream = if model.starts_with("anthropic/") || model.starts_with("claude") {
+                Some("planner:anthropic")
+            } else if model.starts_with("openai/") || model.starts_with("gpt") {
+                Some("planner:openai")
+            } else if model.starts_with("google/") || model.starts_with("gemini") {
+                Some("planner:google")
+            } else if model.starts_with("deepseek/") {
+                Some("planner:deepseek")
+            } else if model.starts_with("qwen/") || model.starts_with("alibaba/") {
+                Some("planner:alibaba")
+            } else {
+                Some("planner:other-vendor")
+            };
+            if let Some(upstream) = upstream {
+                recipients.push(upstream.into());
+            }
+        }
+        ModelProvider::OpenAi => recipients.push("planner:openai".into()),
+        ModelProvider::Anthropic => recipients.push("planner:anthropic".into()),
+        ModelProvider::Gemini => recipients.push("planner:google".into()),
+        ModelProvider::DeepSeek => recipients.push("planner:deepseek".into()),
+        ModelProvider::Local => recipients.push("planner:local".into()),
+        ModelProvider::Demo => {}
+    }
+    if include_live {
+        recipients.push(
+            match state.live_settings.selected() {
+                LiveProvider::GeminiLive => "live:google",
+                LiveProvider::OpenAiRealtime => "live:openai",
+                LiveProvider::QwenOmni => "live:alibaba",
+            }
+            .into(),
+        );
+    }
+    if let Some(provider) = state.stt_settings.current().cloud_provider() {
+        recipients.push(stt_disclosure_recipient(provider).into());
+    }
+    let snapshot = state.controller.snapshot()?;
+    if snapshot.speech.enabled && matches!(snapshot.speech.engine, speech::SpeechEngineKind::Openai) {
+        recipients.push("speech:openai".into());
+    }
+    recipients.sort();
+    recipients.dedup();
+    Ok(recipients)
+}
+
+fn stt_disclosure_recipient(provider: SttProvider) -> &'static str {
+    match provider {
+        SttProvider::OpenAi => "stt:openai",
+        SttProvider::Gemini => "stt:google",
+        SttProvider::DeepSeek => "stt:deepseek",
+    }
+}
+
+fn refresh_data_disclosure(state: &AppState, include_live: bool) -> Result<AppSnapshot, String> {
+    let recipients = current_disclosure_recipients(state, include_live)?;
+    let accepted = consent_store::accepted_recipients(&state.consent_path);
+    let covered = consent_store::covers(&accepted, &recipients);
+    state.controller.set_disclosure(recipients, accepted, covered)
+}
+
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     state.controller.snapshot()
+}
+
+#[tauri::command]
+fn privacy_capture_policy(state: State<'_, AppState>) -> Result<privacy_policy::PrivacyCapturePolicy, String> {
+    let snapshot = state.controller.snapshot()?;
+    let connection = state
+        .last_connection
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    Ok(privacy_policy::PrivacyCapturePolicy::inspect(
+        connection.as_ref().map(|value| value.mode.as_str()),
+        connection.as_ref().and_then(|value| value.private.as_deref()),
+        snapshot.connected,
+        snapshot.screen_shared,
+        snapshot.model_sees_drawings,
+    ))
+}
+
+#[tauri::command]
+fn shortcut_settings_get(state: State<'_, AppState>) -> shortcuts::ShortcutSettings {
+    state.shortcuts.current()
+}
+
+#[tauri::command]
+fn save_shortcut_settings(
+    state: State<'_, AppState>,
+    settings: shortcuts::ShortcutSettings,
+) -> Result<shortcuts::ShortcutSettings, String> {
+    let settings = settings.normalize()?;
+    let previous = state.shortcuts.current();
+    hotkey::check_registration(&settings, &previous)?;
+    state.shortcuts.save(settings)
+}
+
+#[tauri::command]
+fn brain_settings_get(state: State<'_, AppState>) -> BrainRuntimeSettings {
+    state.brain_settings.current()
+}
+
+#[tauri::command]
+fn startup_registration_get() -> Result<startup_registration::StartupRegistration, String> {
+    startup_registration::status()
+}
+
+#[tauri::command]
+fn set_startup_registration(enabled: bool) -> Result<startup_registration::StartupRegistration, String> {
+    startup_registration::set_enabled(enabled)
+}
+
+#[tauri::command]
+fn save_brain_settings(
+    state: State<'_, AppState>,
+    settings: BrainRuntimeSettings,
+) -> Result<BrainRuntimeSettings, String> {
+    let saved = state.brain_settings.save(settings)?;
+    let _ = state
+        .controller
+        .log("brain_settings_saved", format!("auto_start={}", saved.auto_start));
+    Ok(saved)
+}
+
+#[tauri::command]
+fn content_settings_get(state: State<'_, AppState>) -> ContentSettings {
+    state.content_settings.current()
+}
+
+#[tauri::command]
+fn save_content_settings(state: State<'_, AppState>, settings: ContentSettings) -> Result<ContentSettings, String> {
+    let previous = state.content_settings.current();
+    let saved = state.content_settings.save(settings)?;
+    if previous.memory_enabled != saved.memory_enabled {
+        let text = if saved.memory_enabled {
+            state.memory.context()
+        } else {
+            String::new()
+        };
+        if let Err(error) = state.session.set_memory(text) {
+            let _ = state.controller.log("memory_sync_failed", error);
+        }
+    }
+    if previous.app_notes_enabled != saved.app_notes_enabled {
+        let _ = state.controller.log(
+            "app_notes_apply_next_session",
+            format!("enabled={}", saved.app_notes_enabled),
+        );
+    }
+    let _ = state.controller.log(
+        "content_settings_saved",
+        format!(
+            "memory_enabled={}; app_notes_enabled={}",
+            saved.memory_enabled, saved.app_notes_enabled
+        ),
+    );
+    Ok(saved)
+}
+
+#[tauri::command]
+fn safety_settings_get(state: State<'_, AppState>) -> SafetySettings {
+    state.safety_settings.current()
+}
+
+#[tauri::command]
+fn save_safety_settings(state: State<'_, AppState>, settings: SafetySettings) -> Result<SafetySettings, String> {
+    let previous = state.safety_settings.current();
+    let saved = state.safety_settings.save(settings)?;
+    if previous.countdown_s != saved.countdown_s {
+        if let Err(error) = state.session.set_confirm_countdown(saved.countdown_s) {
+            let _ = state.controller.log("confirm_countdown_sync_failed", error);
+        }
+    }
+    if previous.confirm_risky != saved.confirm_risky {
+        let _ = state.controller.log(
+            "confirm_risky_apply_next_session",
+            format!("enabled={}", saved.confirm_risky),
+        );
+    }
+    let _ = state.controller.log(
+        "safety_settings_saved",
+        format!(
+            "confirm_risky={}; countdown_s={}",
+            saved.confirm_risky, saved.countdown_s
+        ),
+    );
+    Ok(saved)
+}
+
+fn windows_version() -> String {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("cmd")
+        .args(["/C", "ver"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("{} {}", std::env::consts::OS, std::env::consts::ARCH))
+}
+
+fn diagnostic_report_text(state: &AppState) -> Result<String, String> {
+    let snapshot = state.controller.snapshot()?;
+    let connection = state
+        .last_connection
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let planner = state.model_settings.selected();
+    let planner_provider = planner
+        .as_ref()
+        .map(|choice| choice.provider.as_str())
+        .unwrap_or("not configured");
+    let planner_model = planner.as_ref().map(|choice| choice.model.as_str()).unwrap_or("");
+    let planner_key = planner
+        .as_ref()
+        .map(|choice| {
+            if model_credentials::has(choice.provider) {
+                "saved"
+            } else {
+                "missing"
+            }
+        })
+        .unwrap_or("missing");
+    let live = state.live_settings.selected();
+    let mode = connection
+        .as_ref()
+        .map(|value| value.mode.as_str())
+        .unwrap_or("not connected");
+    let capture = match connection.as_ref().and_then(|value| value.private.as_ref()) {
+        Some(_) => "private app",
+        None => "whole-screen",
+    };
+    let windows_version = windows_version();
+    let facts = ReportFacts {
+        app_version: env!("CARGO_PKG_VERSION"),
+        windows_version: &windows_version,
+        webview2_version: snapshot.webview2_version.as_deref(),
+        mode,
+        capture,
+        connected: snapshot.connected,
+        planner_provider,
+        planner_model,
+        planner_key,
+        live_provider: provider_label(live),
+        live_key: if live_credentials::has(live) {
+            "saved"
+        } else {
+            "missing"
+        },
+        features: format!("{:?}", snapshot.features),
+        tray_ready: snapshot.tray_ready,
+        overlay_ready: snapshot.overlay_ready,
+        hotkey_ready: snapshot.shortcuts_ready,
+        audio_ready: snapshot.audio_status.is_none(),
+        tasks_recorded: state.controller.history_list("").map(|items| items.len()).unwrap_or(0),
+    };
+    Ok(diagnostic_report::render(
+        &facts,
+        &diagnostic_report::read_log(&state.log_path),
+    ))
+}
+
+#[tauri::command]
+fn diagnostic_report_copy(state: State<'_, AppState>) -> Result<usize, String> {
+    let report = diagnostic_report_text(&state)?;
+    if !set_clipboard_text(&report) {
+        return Err("Windows clipboard is busy; try again".into());
+    }
+    let _ = state
+        .controller
+        .log("diagnostic_report_copied", format!("bytes={}", report.len()));
+    Ok(report.len())
+}
+
+#[tauri::command]
+fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[tauri::command]
+fn memory_get(state: State<'_, AppState>) -> serde_json::Value {
+    let settings = state.content_settings.current();
+    serde_json::json!({
+        "enabled": settings.memory_enabled,
+        "contents": state.memory.contents(),
+        "context": if settings.memory_enabled { state.memory.context() } else { String::new() },
+        "warning": state.memory.warning(),
+        "recipientScope": memory_store::disclosure_recipient(),
+    })
+}
+
+#[tauri::command]
+fn memory_clear(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    state.memory.clear()?;
+    state.session.set_memory("")?;
+    let _ = state.controller.log("memory_cleared", "local task memory removed");
+    Ok(memory_get(state))
+}
+
+#[tauri::command]
+fn app_notes_get(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let snapshot = state.app_notes.snapshot()?;
+    Ok(serde_json::json!({
+        "enabled": state.content_settings.current().app_notes_enabled,
+        "apps": snapshot.apps,
+        "recipientScope": app_notes::disclosure_recipient(),
+    }))
+}
+
+#[tauri::command]
+fn app_notes_add(state: State<'_, AppState>, app: String, note: String) -> Result<serde_json::Value, String> {
+    let _ = state.app_notes.add(&app, &note)?;
+    let _ = state
+        .controller
+        .log("app_note_added", "stored locally; applies on the next session");
+    app_notes_get(state)
+}
+
+#[tauri::command]
+fn app_notes_remove(state: State<'_, AppState>, app: String) -> Result<serde_json::Value, String> {
+    let _ = state.app_notes.remove(&app)?;
+    let _ = state
+        .controller
+        .log("app_notes_removed", "stored locally; applies on the next session");
+    app_notes_get(state)
+}
+
+#[tauri::command]
+fn app_notes_clear(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let _ = state.app_notes.clear()?;
+    let _ = state.controller.log("app_notes_cleared", "all per-app notes removed");
+    app_notes_get(state)
+}
+
+#[tauri::command]
+fn onboarding_get(state: State<'_, AppState>) -> onboarding::OnboardingStatus {
+    state.onboarding.status()
+}
+
+#[tauri::command]
+fn onboarding_update(state: State<'_, AppState>, step: String) -> Result<onboarding::OnboardingStatus, String> {
+    state.onboarding.save_step(&step)
+}
+
+#[tauri::command]
+fn onboarding_complete(state: State<'_, AppState>) -> Result<onboarding::OnboardingStatus, String> {
+    state.onboarding.complete()
+}
+
+#[tauri::command]
+fn onboarding_reset(state: State<'_, AppState>) -> Result<onboarding::OnboardingStatus, String> {
+    state.onboarding.reset()
 }
 
 #[tauri::command]
@@ -221,19 +726,22 @@ fn request_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
 
 #[tauri::command]
 fn approve_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    let snapshot = state.controller.approve_consent()?;
-    if let Err(error) = consent_store::accept(&state.consent_path) {
-        let _ = state.controller.log("consent_persist_failed", error);
+    let current = state.controller.snapshot()?;
+    if current.disclosure_recipients.is_empty() {
+        return Err("compute the current data recipients before approving".into());
     }
+    consent_store::accept(&state.consent_path, &current.disclosure_recipients)?;
+    state.controller.approve_consent()?;
+    let snapshot = refresh_data_disclosure(&state, false)?;
     spawn_auto_connect(state.inner().clone(), DEFAULT_BRAIN_URL.into());
     Ok(snapshot)
 }
 
 #[tauri::command]
 fn deny_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    let snapshot = state.controller.deny_consent()?;
+    state.controller.deny_consent()?;
     consent_store::clear(&state.consent_path)?;
-    Ok(snapshot)
+    refresh_data_disclosure(&state, false)
 }
 
 #[tauri::command]
@@ -277,7 +785,21 @@ fn history_log(state: State<'_, AppState>, task_id: String) -> Result<String, St
 #[tauri::command]
 fn live_start(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     state.controller.require_feature(|features| features.live_duplex)?;
-    if !state.controller.snapshot()?.connected {
+    if planner_is_demo(&state) {
+        return Err("Demo is offline and cannot start Live; choose a real planner and Live provider first".into());
+    }
+    if state.stt_settings.current().blocks_live() {
+        return Err(
+            "Live streams your voice to its provider and cannot run while on-device speech input is selected".into(),
+        );
+    }
+    let disclosure = refresh_data_disclosure(&state, true)?;
+    if !disclosure.consented {
+        let _ = state.session.disconnect();
+        let _ = state.controller.request_consent();
+        return Err("approve the updated data recipients before starting Live".into());
+    }
+    if !disclosure.connected {
         return Err("connect to a brain first".into());
     }
     let provider = state.live_settings.selected();
@@ -312,7 +834,21 @@ fn live_stop_reaches_session(previous: &AppSnapshot) -> bool {
 #[tauri::command]
 fn live_consent(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     state.controller.require_feature(|features| features.live_duplex)?;
-    if !state.controller.snapshot()?.connected {
+    if planner_is_demo(&state) {
+        return Err("Demo is offline and cannot start Live; choose a real planner and Live provider first".into());
+    }
+    if state.stt_settings.current().blocks_live() {
+        return Err(
+            "Live streams your voice to its provider and cannot run while on-device speech input is selected".into(),
+        );
+    }
+    let disclosure = refresh_data_disclosure(&state, true)?;
+    if !disclosure.consented {
+        let _ = state.session.disconnect();
+        let _ = state.controller.request_consent();
+        return Err("approve the updated data recipients before starting Live".into());
+    }
+    if !disclosure.connected {
         return Err("connect to a brain first".into());
     }
     let provider = state.live_settings.selected();
@@ -346,7 +882,13 @@ fn live_stop(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
 
 #[tauri::command]
 fn set_speech_settings(state: State<'_, AppState>, settings: SpeechSettings) -> Result<AppSnapshot, String> {
-    state.controller.set_speech_settings(settings)
+    let before = state.controller.snapshot()?;
+    state.controller.set_speech_settings(settings)?;
+    let snapshot = refresh_data_disclosure(&state, live_mode_active(&before))?;
+    if !snapshot.consented {
+        let _ = state.session.disconnect();
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -375,13 +917,307 @@ fn live_key_status() -> LiveKeyStatus {
 }
 
 #[tauri::command]
+fn microphone_settings_get() -> Result<audio_win::microphone::MicrophoneSnapshot, String> {
+    audio_win::current_microphone_snapshot()
+}
+
+#[tauri::command]
+fn capability_readiness_get() -> capability_readiness::CapabilityReadinessUi {
+    capability_readiness::inspect()
+}
+
+#[tauri::command]
+fn open_sound_settings() -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg("ms-settings:sound")
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("could not open Windows sound settings: {error}"))
+}
+
+#[tauri::command]
+fn save_microphone_selection(
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<audio_win::microphone::MicrophoneSnapshot, String> {
+    let settings = audio_win::microphone::MicrophoneSettings::load(audio_win::microphone::default_path());
+    let previous = settings.selected_id();
+    let selected = settings.select(device_id.as_deref())?;
+    if let Err(error) = state.controller.select_microphone(selected.clone()) {
+        let _ = settings.select(previous.as_deref());
+        return Err(error);
+    }
+    let _ = state.controller.log(
+        "microphone_selection_saved",
+        if selected.is_some() {
+            "system_default=false"
+        } else {
+            "system_default=true"
+        },
+    );
+    audio_win::microphone_snapshot(&settings)
+}
+
+fn model_settings_status(state: &AppState) -> ModelSettingsStatus {
+    let configured = state.model_settings.selected();
+    let choice = configured.clone().unwrap_or(ModelChoice {
+        provider: ModelProvider::default(),
+        model: ModelProvider::default().default_model().into(),
+    });
+    let keys = model_credentials::status();
+    let providers = ModelProvider::ALL
+        .into_iter()
+        .map(|provider| ModelProviderStatus {
+            id: provider.as_str().into(),
+            default_model: provider.default_model().into(),
+            key_environment: provider.key_environment().map(str::to_string),
+            requires_key: provider.key_environment().is_some(),
+            configured_key: match provider {
+                ModelProvider::OpenRouter => keys.openrouter,
+                ModelProvider::OpenAi => keys.openai,
+                ModelProvider::Anthropic => keys.anthropic,
+                ModelProvider::Gemini => keys.gemini,
+                ModelProvider::DeepSeek => keys.deepseek,
+                ModelProvider::Local => keys.local,
+                ModelProvider::Demo => true,
+            },
+        })
+        .collect();
+    ModelSettingsStatus {
+        provider: choice.provider.as_str().into(),
+        model: choice.model,
+        configured: configured.is_some(),
+        providers,
+    }
+}
+
+#[tauri::command]
+fn model_settings_get(state: State<'_, AppState>) -> ModelSettingsStatus {
+    model_settings_status(&state)
+}
+
+#[tauri::command]
+async fn model_readiness_check(provider: String, model: String) -> Result<ModelAvailabilityReport, String> {
+    let provider = ModelProvider::parse(&provider)?;
+    let model = model.trim().to_string();
+    if model.len() > 256 || model.chars().any(char::is_control) {
+        return Err("model must be at most 256 characters and cannot contain control characters".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let ollama = (provider == ModelProvider::Local).then(model_readiness::discover_ollama);
+        let readiness = model_readiness::assess_model_readiness(
+            provider.as_str(),
+            &model,
+            model_credentials::has(provider),
+            ollama.as_ref(),
+            ChatGptPlanProbe::NotChecked,
+        );
+        ModelAvailabilityReport { readiness, ollama }
+    })
+    .await
+    .map_err(|error| format!("could not check model availability: {error}"))
+}
+
+#[tauri::command]
+fn save_model_settings(
+    state: State<'_, AppState>,
+    provider: String,
+    model: String,
+) -> Result<ModelSettingsStatus, String> {
+    let parsed = ModelProvider::parse(&provider)?;
+    if parsed == ModelProvider::Demo {
+        stop_live_if_running(&state)?;
+    }
+    let choice = state.model_settings.select(&provider, &model)?;
+    let _ = state.controller.log(
+        "model_selected",
+        format!("provider={}; model={}", choice.provider.as_str(), choice.model),
+    );
+    if let Err(error) = restart_brain_for_runtime_settings(&state) {
+        let _ = state.controller.log("model_reload_failed", error);
+    }
+    Ok(model_settings_status(&state))
+}
+
+#[tauri::command]
+fn save_model_key(
+    state: State<'_, AppState>,
+    provider: String,
+    api_key: String,
+) -> Result<ModelSettingsStatus, String> {
+    let provider = ModelProvider::parse(&provider)?;
+    model_credentials::save(provider, &api_key)?;
+    let _ = state
+        .controller
+        .log("model_key_saved", format!("provider={}", provider.as_str()));
+    if let Err(error) = restart_brain_for_runtime_settings(&state) {
+        let _ = state.controller.log("model_key_reload_failed", error);
+    }
+    Ok(model_settings_status(&state))
+}
+
+#[tauri::command]
+async fn verify_model_key(provider: String, api_key: String) -> Result<key_verification::KeyCheckVerdict, String> {
+    let provider = ModelProvider::parse(&provider)?;
+    tauri::async_runtime::spawn_blocking(move || key_verification::verify(provider, &api_key))
+        .await
+        .map_err(|error| format!("could not check the API key: {error}"))?
+}
+
+#[tauri::command]
+fn clear_model_key(state: State<'_, AppState>, provider: String) -> Result<ModelSettingsStatus, String> {
+    let provider = ModelProvider::parse(&provider)?;
+    model_credentials::clear(provider)?;
+    let _ = state
+        .controller
+        .log("model_key_cleared", format!("provider={}", provider.as_str()));
+    if let Err(error) = restart_brain_for_runtime_settings(&state) {
+        let _ = state.controller.log("model_key_reload_failed", error);
+    }
+    Ok(model_settings_status(&state))
+}
+
+fn stop_voice_input_for_runtime_change(state: &AppState) -> Result<(), String> {
+    state.controller.set_hotkey(false)?;
+    stop_live_if_running(state)
+}
+
+#[tauri::command]
+fn stt_settings_get(state: State<'_, AppState>) -> SttSettingsStatus {
+    SttSettingsStatus::for_settings(state.stt_settings.current(), state.local_stt.snapshot())
+}
+
+#[tauri::command]
+fn save_stt_settings(state: State<'_, AppState>, settings: SttSettings) -> Result<SttSettingsStatus, String> {
+    let requested = settings.normalize()?;
+    if requested.mode == SttMode::Local {
+        let local = state.local_stt.snapshot();
+        let installed = local
+            .models
+            .iter()
+            .any(|model| model.spec == requested.local_model && model.state == local_stt::LocalModelState::Ready);
+        if !local.available || !installed {
+            return Err("download and verify the selected on-device speech model first".into());
+        }
+    }
+    let before = state.stt_settings.current();
+    if requested != before {
+        stop_voice_input_for_runtime_change(&state)?;
+        let saved = state.stt_settings.save(requested)?;
+        let _ = state.controller.log(
+            "stt_settings_saved",
+            format!(
+                "mode={}; provider={}; language={}",
+                match saved.mode {
+                    SttMode::Off => "off",
+                    SttMode::Cloud => "cloud",
+                    SttMode::Local => "local",
+                },
+                saved.provider.as_str(),
+                if saved.language.is_empty() {
+                    "auto"
+                } else {
+                    &saved.language
+                }
+            ),
+        );
+        if let Err(error) = restart_brain_for_runtime_settings(&state) {
+            let _ = state.controller.log("stt_runtime_reload_failed", error.clone());
+            return Err(error);
+        }
+    }
+    Ok(SttSettingsStatus::for_settings(
+        state.stt_settings.current(),
+        state.local_stt.snapshot(),
+    ))
+}
+
+#[tauri::command]
+fn save_stt_api_key(state: State<'_, AppState>, provider: String, api_key: String) -> Result<SttKeyStatus, String> {
+    let provider = SttProvider::parse(&provider)?;
+    stt_credentials::save(provider, &api_key)?;
+    let _ = state
+        .controller
+        .log("stt_key_saved", format!("provider={}", provider.as_str()));
+    if state.stt_settings.current().cloud_provider() == Some(provider) {
+        stop_voice_input_for_runtime_change(&state)?;
+        if let Err(error) = restart_brain_for_runtime_settings(&state) {
+            let _ = state.controller.log("stt_key_reload_failed", error.clone());
+            return Err(error);
+        }
+    }
+    Ok(stt_credentials::status())
+}
+
+#[tauri::command]
+fn clear_stt_api_key(state: State<'_, AppState>, provider: String) -> Result<SttKeyStatus, String> {
+    let provider = SttProvider::parse(&provider)?;
+    stt_credentials::clear(provider)?;
+    let _ = state
+        .controller
+        .log("stt_key_cleared", format!("provider={}", provider.as_str()));
+    if state.stt_settings.current().cloud_provider() == Some(provider) {
+        stop_voice_input_for_runtime_change(&state)?;
+        if let Err(error) = restart_brain_for_runtime_settings(&state) {
+            let _ = state.controller.log("stt_key_reload_failed", error.clone());
+            return Err(error);
+        }
+    }
+    Ok(stt_credentials::status())
+}
+
+#[tauri::command]
+fn local_speech_models_get(state: State<'_, AppState>) -> local_stt::LocalSpeechSnapshot {
+    state.local_stt.snapshot()
+}
+
+#[tauri::command]
+fn install_local_speech_model(
+    state: State<'_, AppState>,
+    spec: String,
+) -> Result<local_stt::LocalSpeechSnapshot, String> {
+    let snapshot = state.local_stt.install(&spec)?;
+    let _ = state
+        .controller
+        .log("local_stt_install_started", format!("model={spec}"));
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn cancel_local_speech_model(state: State<'_, AppState>) -> local_stt::LocalSpeechSnapshot {
+    let snapshot = state.local_stt.cancel();
+    let _ = state.controller.log("local_stt_install_cancelled", "cancelled=1");
+    snapshot
+}
+
+#[tauri::command]
+fn remove_local_speech_model(
+    state: State<'_, AppState>,
+    spec: String,
+) -> Result<local_stt::LocalSpeechSnapshot, String> {
+    let current = state.stt_settings.current();
+    if current.mode == SttMode::Local && current.local_model == spec {
+        stop_voice_input_for_runtime_change(&state)?;
+        let next = SttSettings {
+            mode: SttMode::Off,
+            ..current
+        };
+        state.stt_settings.save(next)?;
+        restart_brain_for_runtime_settings(&state)?;
+    }
+    let snapshot = state.local_stt.remove(&spec)?;
+    let _ = state.controller.log("local_stt_model_removed", format!("model={spec}"));
+    Ok(snapshot)
+}
+
+#[tauri::command]
 fn save_live_key(state: State<'_, AppState>, provider: String, api_key: String) -> Result<LiveKeyStatus, String> {
     let provider = LiveProvider::parse(&provider)?;
     live_credentials::save(provider, &api_key)?;
     let _ = state
         .controller
         .log("live_key_saved", format!("provider={}", provider.as_str()));
-    if let Err(error) = restart_brain_for_live_keys(&state) {
+    if let Err(error) = restart_brain_for_runtime_settings(&state) {
         let _ = state.controller.log("live_key_reload_failed", error);
     }
     Ok(live_credentials::status())
@@ -397,7 +1233,7 @@ fn clear_live_key(state: State<'_, AppState>, provider: String) -> Result<LiveKe
     let _ = state
         .controller
         .log("live_key_cleared", format!("provider={}", provider.as_str()));
-    if let Err(error) = restart_brain_for_live_keys(&state) {
+    if let Err(error) = restart_brain_for_runtime_settings(&state) {
         let _ = state.controller.log("live_key_reload_failed", error);
     }
     Ok(live_credentials::status())
@@ -416,6 +1252,10 @@ fn select_live_provider(state: State<'_, AppState>, provider: String) -> Result<
     let _ = state
         .controller
         .log("live_provider_selected", format!("provider={}", selected.as_str()));
+    let snapshot = refresh_data_disclosure(&state, false)?;
+    if !snapshot.consented {
+        let _ = state.session.disconnect();
+    }
     Ok(selected.as_str().to_string())
 }
 
@@ -445,13 +1285,19 @@ fn connect_session(
     if mode == "drive" && !snapshot.drive_consented {
         return Err("approve Drive control separately before connecting".into());
     }
+    if mode == "drive" {
+        let readiness = capability_readiness::inspect();
+        if let Some(reason) = capability_readiness::drive_block_reason(&readiness) {
+            return Err(reason.into());
+        }
+    }
     let private = private
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
     if mode == "background" && private.is_none() {
         return Err("Background mode needs a target application".into());
     }
-    let resume_live = if live_mode_active(&snapshot) {
+    let resume_live = if should_resume_live(&snapshot) {
         let provider = state.live_settings.selected();
         if !live_credentials::has(provider) {
             return Err(format!(
@@ -463,11 +1309,7 @@ fn connect_session(
     } else {
         None
     };
-    connect_requested(
-        &state,
-        ConnectionSettings { url, mode, private },
-        resume_live,
-    )
+    connect_requested(&state, ConnectionSettings { url, mode, private }, resume_live)
 }
 
 fn live_mode_active(snapshot: &AppSnapshot) -> bool {
@@ -475,6 +1317,10 @@ fn live_mode_active(snapshot: &AppSnapshot) -> bool {
         snapshot.live.phase,
         live::LivePhase::Off | live::LivePhase::Failed | live::LivePhase::Stopping
     )
+}
+
+fn should_resume_live(snapshot: &AppSnapshot) -> bool {
+    live_mode_active(snapshot) && snapshot.live_consented
 }
 
 #[tauri::command]
@@ -486,18 +1332,166 @@ fn submit_text(state: State<'_, AppState>, text: String) -> Result<(), String> {
     if !snapshot.consented || !snapshot.screen_shared {
         return Err("screen sharing was not approved".into());
     }
-    state.session.submit(text)
+    state.session.submit(text)?;
+    let _ = state.controller.clear_session_error();
+    Ok(())
+}
+
+fn confirmation_returns_to_target(
+    answer_insert: runtime::AnswerInsertUi,
+    pending_id: Option<&str>,
+    requested_id: &str,
+    approved: bool,
+) -> bool {
+    approved && answer_insert == runtime::AnswerInsertUi::Inserting && pending_id == Some(requested_id)
 }
 
 #[tauri::command]
-fn confirm_task(state: State<'_, AppState>, id: String, approved: bool) -> Result<(), String> {
-    state.session.confirm(id, approved)
+fn confirm_task(app: AppHandle, state: State<'_, AppState>, id: String, approved: bool) -> Result<(), String> {
+    let snapshot = state.controller.snapshot()?;
+    let pending_id = snapshot.pending_confirm.as_ref().map(|prompt| prompt.id.as_str());
+    if !confirmation_returns_to_target(snapshot.answer_insert, pending_id, &id, approved) {
+        return state.session.confirm(id, approved);
+    }
+    let window = app.get_webview_window("main").ok_or("Freefall window is unavailable")?;
+    window
+        .hide()
+        .map_err(|error| format!("could not return focus to the target app: {error}"))?;
+    let session = state.session.clone();
+    let controller = state.controller.clone();
+    let retry_app = app.clone();
+    thread::Builder::new()
+        .name("freefall-insert-confirm".into())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            if let Err(error) = session.confirm(id, true) {
+                let _ = controller.log("answer_insert_confirm_failed", "session_queue_unavailable");
+                let _ = controller.answer_insert_state(runtime::AnswerInsertUi::Failed);
+                let state = retry_app.state::<AppState>();
+                let _ = show_main_window(&retry_app, &state, false);
+                let _ = controller.session_status(true, Some(error));
+            }
+        })
+        .map_err(|error| format!("could not schedule the insert confirmation: {error}"))?;
+    Ok(())
+}
+
+fn stop_active_work(
+    controller: &runtime::ControllerClient,
+    session: &session::SessionClient,
+) -> Result<AppSnapshot, String> {
+    controller.live_stop()?;
+    let snapshot = controller.cancel_work()?;
+    session.stop()?;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-fn stop_task(state: State<'_, AppState>) -> Result<(), String> {
-    state.controller.live_stop()?;
-    state.session.stop()
+fn stop_task(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    stop_active_work(&state.controller, &state.session)
+}
+
+#[tauri::command]
+fn dismiss_current_answer(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.controller.dismiss_current_answer()
+}
+
+#[tauri::command]
+fn insert_current_answer(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    let snapshot = state.controller.snapshot()?;
+    let answer = snapshot.current_answer.as_deref().ok_or("there is no current answer")?;
+    if !snapshot.connected || !snapshot.consented || !snapshot.screen_shared {
+        return Err("connect and allow sharing before inserting".into());
+    }
+    if snapshot.pending_confirm.is_some()
+        || snapshot
+            .current_task
+            .as_ref()
+            .is_some_and(|task| matches!(task.state.as_str(), "active" | "queued"))
+    {
+        return Err("wait for the current task or confirmation to finish before inserting".into());
+    }
+    let text = freefall_client_core::answer::for_insert(answer).ok_or("there is nothing safe to insert")?;
+    let window = app.get_webview_window("main").ok_or("Freefall window is unavailable")?;
+    let watch_app = app.clone();
+    let watch_controller = state.controller.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("freefall-insert-result".into())
+        .spawn(move || watch_insert_result(watch_app, watch_controller))
+    {
+        return Err(format!("could not watch the insert result: {error}"));
+    }
+    state
+        .controller
+        .answer_insert_state(runtime::AnswerInsertUi::Inserting)?;
+    if let Err(error) = window.hide() {
+        let _ = state.controller.answer_insert_state(runtime::AnswerInsertUi::Failed);
+        return Err(format!("could not return focus to the target app: {error}"));
+    }
+    let session = state.session.clone();
+    let controller = state.controller.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("freefall-insert-answer".into())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            if session.insert_answer(text).is_err() {
+                let _ = controller.log("answer_insert_failed", "session_queue_unavailable");
+                let _ = controller.answer_insert_state(runtime::AnswerInsertUi::Failed);
+            }
+        })
+    {
+        let _ = state.controller.answer_insert_state(runtime::AnswerInsertUi::Failed);
+        let _ = show_main_window(&app, &state, false);
+        return Err(format!("could not schedule insert: {error}"));
+    }
+    state.controller.snapshot()
+}
+
+fn watch_insert_result(app: AppHandle, controller: ControllerClient) {
+    let started = Instant::now();
+    let mut inserting = false;
+    let mut shown_confirmation = None;
+    loop {
+        let snapshot = match controller.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(_) => return,
+        };
+        if snapshot.answer_insert == runtime::AnswerInsertUi::Inserting {
+            inserting = true;
+            if let Some(prompt) = snapshot.pending_confirm.as_ref()
+                && shown_confirmation.as_deref() != Some(prompt.id.as_str())
+            {
+                let state = app.state::<AppState>();
+                let _ = show_main_window(&app, &state, false);
+                let _ = controller.log("answer_insert_confirmation_shown", "returned_to_confirm");
+                shown_confirmation = Some(prompt.id.clone());
+            }
+        } else if inserting {
+            if snapshot.pending_confirm.is_some()
+                || matches!(
+                    snapshot.answer_insert,
+                    runtime::AnswerInsertUi::Planned | runtime::AnswerInsertUi::Failed
+                )
+            {
+                let _ = controller.log("answer_insert_result_shown", "needs_user_or_failed");
+                let state = app.state::<AppState>();
+                let _ = show_main_window(&app, &state, false);
+            }
+            return;
+        } else if started.elapsed() > Duration::from_secs(2) {
+            return;
+        }
+        if started.elapsed() > Duration::from_secs(40) {
+            if inserting {
+                let _ = controller.answer_insert_state(runtime::AnswerInsertUi::Failed);
+                let _ = controller.log("answer_insert_result_shown", "timed_out");
+                let state = app.state::<AppState>();
+                let _ = show_main_window(&app, &state, false);
+            }
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[tauri::command]
@@ -607,10 +1601,79 @@ fn show_main_window(app: &AppHandle, state: &AppState, autotest: bool) -> tauri:
     Ok(())
 }
 
+fn show_tray_pane(app: &AppHandle, pane: &'static str) {
+    let state = app.state::<AppState>();
+    let _ = state.controller.log("tray_open", format!("menu; pane={pane}"));
+    if let Err(error) = show_main_window(app, &state, false) {
+        let _ = state.controller.log("window_error", error.to_string());
+        return;
+    }
+    let _ = app.emit("freefall-navigate", pane);
+    let delayed = app.clone();
+    let _ = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(800));
+        let _ = delayed.emit("freefall-navigate", pane);
+    });
+}
+
+fn tray_uses_chinese() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::GetUserDefaultUILanguage;
+
+        return (unsafe { GetUserDefaultUILanguage() } & 0x03ff) == 0x04;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn tray_is_stoppable(snapshot: &AppSnapshot) -> bool {
+    let live_active = !matches!(
+        snapshot.live.phase,
+        live::LivePhase::Off | live::LivePhase::Failed | live::LivePhase::Stopping
+    );
+    let task_active = snapshot
+        .current_task
+        .as_ref()
+        .is_some_and(|task| task.state == "active");
+    tray_presence::TrayState::classify(
+        snapshot.pending_confirm.is_some(),
+        live_active,
+        task_active,
+        snapshot.current_answer.is_some(),
+        snapshot.connected,
+    )
+    .stoppable()
+}
+
 fn tray(app: &tauri::App, state: &AppState) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "打开 Freefall", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let chinese = tray_uses_chinese();
+    let status = MenuItem::with_id(
+        app,
+        "status",
+        if chinese { "状态：空闲" } else { "Status: idle" },
+        false,
+        None::<&str>,
+    )?;
+    let open_label = if chinese { "打开 Freefall" } else { "Open Freefall" };
+    let stop_label = if chinese {
+        "停止当前工作"
+    } else {
+        "Stop current work"
+    };
+    let history_label = if chinese { "任务历史" } else { "Task history" };
+    let models_label = if chinese { "模型服务" } else { "Model service" };
+    let system_label = if chinese { "系统状态" } else { "System status" };
+    let quit_label = if chinese { "退出" } else { "Quit" };
+    let open = MenuItem::with_id(app, "open", open_label, true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "stop", stop_label, false, None::<&str>)?;
+    let history = MenuItem::with_id(app, "history", history_label, true, None::<&str>)?;
+    let models = MenuItem::with_id(app, "models", models_label, true, None::<&str>)?;
+    let system = MenuItem::with_id(app, "system", system_label, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&status, &open, &stop, &history, &models, &system, &quit])?;
     let icon = app
         .default_window_icon()
         .cloned()
@@ -626,8 +1689,20 @@ fn tray(app: &tauri::App, state: &AppState) -> tauri::Result<()> {
                 let _ = state.controller.log("tray_open", "menu");
                 if let Err(error) = show_main_window(app, &state, false) {
                     let _ = state.controller.log("window_error", error.to_string());
+                } else {
+                    let _ = state.controller.open_command_box();
                 }
             }
+            "stop" => {
+                let state = app.state::<AppState>();
+                let _ = state.controller.log("tray_stop", "menu");
+                if let Err(error) = stop_active_work(&state.controller, &state.session) {
+                    let _ = state.controller.log("tray_stop_failed", error);
+                }
+            }
+            "history" => show_tray_pane(app, "history"),
+            "models" => show_tray_pane(app, "models"),
+            "system" => show_tray_pane(app, "system"),
             "quit" => {
                 let state = app.state::<AppState>();
                 let _ = state.controller.log("tray_quit", "menu");
@@ -651,6 +1726,40 @@ fn tray(app: &tauri::App, state: &AppState) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    let status_for_thread = status.clone();
+    let stop_for_thread = stop.clone();
+    let app_for_thread = app.handle().clone();
+    let _ = thread::Builder::new()
+        .name("freefall-tray-status".into())
+        .spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(600));
+                let state = app_for_thread.state::<AppState>();
+                let Ok(snapshot) = state.controller.snapshot() else {
+                    continue;
+                };
+                let live_active = !matches!(
+                    snapshot.live.phase,
+                    live::LivePhase::Off | live::LivePhase::Failed | live::LivePhase::Stopping
+                );
+                let task_active = snapshot
+                    .current_task
+                    .as_ref()
+                    .is_some_and(|task| task.state == "active");
+                let presence = tray_presence::TrayState::classify(
+                    snapshot.pending_confirm.is_some(),
+                    live_active,
+                    task_active,
+                    snapshot.current_answer.is_some(),
+                    snapshot.connected,
+                );
+                let _ = status_for_thread.set_text(presence.status(chinese));
+                let _ = stop_for_thread.set_enabled(tray_is_stoppable(&snapshot));
+                if let Some(tray) = app_for_thread.tray_by_id("freefall-poc") {
+                    let _ = tray.set_tooltip(Some(presence.tooltip(chinese)));
+                }
+            }
+        });
     let _ = state.controller.set_tray_ready();
     Ok(())
 }
@@ -666,9 +1775,13 @@ fn initial_snapshot(webview2_version: Option<String>, features: FeatureFlags) ->
         hotkey_spec: HOTKEY.into(),
         hotkey_down: false,
         hotkey_presses: 0,
+        command_box_requests: 0,
+        shortcuts_ready: false,
         consent_required: false,
         consented: false,
         screen_shared: false,
+        disclosure_recipients: Vec::new(),
+        disclosure_accepted_recipients: Vec::new(),
         drive_consent_required: false,
         drive_consented: false,
         live_consented: false,
@@ -681,7 +1794,11 @@ fn initial_snapshot(webview2_version: Option<String>, features: FeatureFlags) ->
         speech: speech::SpeechUi::default(),
         connected: false,
         session_error: None,
+        provider_health: None,
         pending_confirm: None,
+        current_task: None,
+        current_answer: None,
+        answer_insert: runtime::AnswerInsertUi::Idle,
         model_sees_drawings: false,
         teaching: session::TeachingUi::default(),
     }
@@ -887,26 +2004,31 @@ fn clipboard_text() -> Option<String> {
     }
 }
 
-#[cfg(debug_assertions)]
-fn set_clipboard_text(text: &str) {
+fn set_clipboard_text(text: &str) -> bool {
+    use windows::Win32::Foundation::GlobalFree;
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
     unsafe {
         if OpenClipboard(None).is_err() {
-            return;
+            return false;
         }
         let _ = EmptyClipboard();
+        let mut written = false;
         if let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
             let pointer = GlobalLock(handle);
             if !pointer.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), pointer.cast::<u8>(), bytes);
                 let _ = GlobalUnlock(handle);
-                let _ = SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(handle.0)));
+                written = SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(handle.0))).is_ok();
+            }
+            if !written {
+                let _ = GlobalFree(Some(handle));
             }
         }
         let _ = CloseClipboard();
+        written
     }
 }
 
@@ -1270,14 +2392,32 @@ fn main() {
             "--self-test" | "--capture-gate" | "--interaction-gate" | "--hidden-probe"
         )
     });
-    if !probe_run && consent_store::accepted(&consent_path) {
-        initial.consented = true;
-        initial.screen_shared = true;
-    }
-
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            privacy_capture_policy,
+            shortcut_settings_get,
+            save_shortcut_settings,
+            brain_settings_get,
+            startup_registration_get,
+            set_startup_registration,
+            save_brain_settings,
+            content_settings_get,
+            save_content_settings,
+            safety_settings_get,
+            save_safety_settings,
+            memory_get,
+            memory_clear,
+            diagnostic_report_copy,
+            app_version,
+            app_notes_get,
+            app_notes_add,
+            app_notes_remove,
+            app_notes_clear,
+            onboarding_get,
+            onboarding_update,
+            onboarding_complete,
+            onboarding_reset,
             request_consent,
             approve_consent,
             deny_consent,
@@ -1295,17 +2435,37 @@ fn main() {
             clear_speech_api_key,
             speech_test,
             speech_stop,
+            stt_settings_get,
+            save_stt_settings,
+            save_stt_api_key,
+            clear_stt_api_key,
+            local_speech_models_get,
+            install_local_speech_model,
+            cancel_local_speech_model,
+            remove_local_speech_model,
             live_key_status,
             save_live_key,
             clear_live_key,
             live_provider_get,
             select_live_provider,
+            microphone_settings_get,
+            save_microphone_selection,
+            capability_readiness_get,
+            open_sound_settings,
+            model_settings_get,
+            model_readiness_check,
+            save_model_settings,
+            save_model_key,
+            verify_model_key,
+            clear_model_key,
             magpie_models,
             configure_magpie,
             connect_session,
             submit_text,
             confirm_task,
             stop_task,
+            dismiss_current_answer,
+            insert_current_answer,
             set_model_sees_drawings,
             clear_overlay,
             pause_overlay,
@@ -1325,7 +2485,7 @@ fn main() {
             let events: Arc<dyn EventSink> = Arc::new(TauriEventSink(app.handle().clone()));
             let worker = ControllerWorker::start(
                 initial.clone(),
-                log_path,
+                log_path.clone(),
                 HistoryStore::default_path(),
                 clock,
                 events,
@@ -1333,7 +2493,17 @@ fn main() {
             )
             .map_err(std::io::Error::other)?;
             let controller = worker.client();
-            let session_worker = session::SessionWorker::start(controller.clone()).map_err(std::io::Error::other)?;
+            let content_settings = Arc::new(ContentSettingsStore::load(ContentSettingsStore::default_path()));
+            let memory = Arc::new(MemoryStore::load(MemoryStore::default_path()));
+            let app_notes = Arc::new(AppNotesStore::load(AppNotesStore::default_path()));
+            let safety_settings = Arc::new(SafetySettingsStore::load(SafetySettingsStore::default_path()));
+            let session_worker = session::SessionWorker::start(
+                controller.clone(),
+                memory.clone(),
+                content_settings.clone(),
+                safety_settings.clone(),
+            )
+            .map_err(std::io::Error::other)?;
             let session = session_worker.client();
             let annotation_path = annotation_store::default_path();
             let app_state = AppState {
@@ -1342,12 +2512,28 @@ fn main() {
                 annotation_path,
                 consent_path,
                 brain: Arc::new(BrainManager::new(BrainLaunchOptions::default())),
+                brain_settings: Arc::new(BrainSettingsStore::load(BrainSettingsStore::default_path())),
+                content_settings,
+                memory,
+                app_notes,
+                safety_settings,
+                log_path,
                 live_settings: Arc::new(LiveSettings::load(LiveSettings::default_path())),
+                model_settings: Arc::new(ModelSettings::load(ModelSettings::default_path())),
+                stt_settings: Arc::new(SttSettingsStore::load(SttSettingsStore::default_path())),
+                local_stt: Arc::new(LocalSpeechManager::new()),
+                shortcuts: Arc::new(shortcuts::ShortcutStore::load(shortcuts::ShortcutStore::default_path())),
+                onboarding: Arc::new(onboarding::OnboardingStore::load(
+                    onboarding::OnboardingStore::default_path(),
+                )),
                 last_connection: Arc::new(Mutex::new(None)),
             };
             app.manage(app_state.clone());
+            if let Err(error) = refresh_data_disclosure(&app_state, false) {
+                let _ = controller.log("disclosure_refresh_failed", error);
+            }
             if !probe_run {
-                spawn_auto_connect(app_state, DEFAULT_BRAIN_URL.into());
+                spawn_auto_connect(app_state.clone(), DEFAULT_BRAIN_URL.into());
             }
             if let Some(error) = &feature_error {
                 let _ = controller.log("features_refused", error);
@@ -1398,7 +2584,38 @@ fn main() {
             } else {
                 let _ = controller.log("overlay_disabled", "feature=rich_overlay");
             }
-            hotkey::spawn(controller.clone(), HOTKEY)?;
+            let stop_controller = controller.clone();
+            let stop_session = app_state.session.clone();
+            let stop_action: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = stop_controller.log("shortcut_stop_triggered", "configured");
+                let _ = stop_active_work(&stop_controller, &stop_session);
+            });
+            let emergency_controller = controller.clone();
+            let emergency_session = app_state.session.clone();
+            let emergency_app = app.handle().clone();
+            let emergency_action: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(move |reason| {
+                let _ = emergency_controller.log("emergency_stop_triggered", reason);
+                let _ = stop_active_work(&emergency_controller, &emergency_session);
+                if reason == "keyboard_monitor_lost" {
+                    emergency_app.exit(0);
+                }
+            });
+            emergency_stop::spawn(emergency_action)?;
+            let open_app = app.handle().clone();
+            let open_controller = controller.clone();
+            let open_action: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = open_controller.log("shortcut_open_triggered", "configured");
+                let state = open_app.state::<AppState>();
+                let _ = show_main_window(&open_app, &state, false);
+                let _ = open_controller.open_command_box();
+            });
+            hotkey::spawn(
+                controller.clone(),
+                Arc::clone(&app_state.shortcuts),
+                stop_action,
+                open_action,
+            )?;
+            let _ = controller.set_shortcuts_ready();
             tray(app, &app.state::<AppState>())?;
 
             let selftest = setup_args.iter().any(|arg| arg == "--self-test");
@@ -1709,7 +2926,7 @@ mod runtime_tests {
     }
 
     #[test]
-    fn reply_voice_text_is_not_persisted_in_settings_history_or_logs() {
+    fn reply_answer_is_transient_in_ui_only_and_not_persisted() {
         let (harness, state) = Harness::with_speech(FeatureFlags {
             history_v2: true,
             ..FeatureFlags::default()
@@ -1726,10 +2943,13 @@ mod runtime_tests {
         let marker = "SENTINEL-voice-only-7f4d";
         harness.client.speech_say(marker).unwrap();
         eventually(|| state.spoken.lock().unwrap().iter().any(|(text, _)| text == marker));
+        assert_eq!(
+            harness.client.snapshot().unwrap().current_answer.as_deref(),
+            Some(marker)
+        );
         let log = harness.log.clone();
         let history = harness.history.clone();
         let speech = crate::speech::settings_path(&history);
-        let sink = harness.sink.clone();
         let persisted = [log, history, speech]
             .into_iter()
             .filter_map(|path| std::fs::read_to_string(path).ok())
@@ -1738,14 +2958,204 @@ mod runtime_tests {
         for text in persisted {
             assert!(!text.contains(marker));
         }
-        assert!(
-            !sink
+    }
+
+    #[test]
+    fn answer_insert_status_is_transient_and_resets_with_the_answer() {
+        let harness = Harness::new(FeatureFlags::default());
+        harness.client.speech_say("Insert this answer").unwrap();
+        harness
+            .client
+            .answer_insert_state(runtime::AnswerInsertUi::Inserting)
+            .unwrap();
+        assert_eq!(
+            harness.client.snapshot().unwrap().answer_insert,
+            runtime::AnswerInsertUi::Inserting
+        );
+        harness
+            .client
+            .answer_insert_state(runtime::AnswerInsertUi::Inserted)
+            .unwrap();
+        assert_eq!(
+            harness.client.snapshot().unwrap().answer_insert,
+            runtime::AnswerInsertUi::Inserted
+        );
+        let dismissed = harness.client.dismiss_current_answer().unwrap();
+        assert!(dismissed.current_answer.is_none());
+        assert_eq!(dismissed.answer_insert, runtime::AnswerInsertUi::Idle);
+
+        harness.client.speech_say("A new answer").unwrap();
+        harness
+            .client
+            .answer_insert_state(runtime::AnswerInsertUi::Failed)
+            .unwrap();
+        harness.client.speech_say("A newer answer").unwrap();
+        assert_eq!(
+            harness.client.snapshot().unwrap().answer_insert,
+            runtime::AnswerInsertUi::Idle
+        );
+        harness.finish();
+    }
+
+    #[test]
+    fn approved_insert_confirmation_yields_to_the_target_before_replying() {
+        use runtime::AnswerInsertUi::{Idle, Inserting};
+
+        assert!(confirmation_returns_to_target(
+            Inserting,
+            Some("confirm-1"),
+            "confirm-1",
+            true
+        ));
+        assert!(!confirmation_returns_to_target(
+            Inserting,
+            Some("confirm-1"),
+            "confirm-1",
+            false
+        ));
+        assert!(!confirmation_returns_to_target(
+            Idle,
+            Some("confirm-1"),
+            "confirm-1",
+            true
+        ));
+        assert!(!confirmation_returns_to_target(
+            Inserting,
+            Some("confirm-2"),
+            "confirm-1",
+            true
+        ));
+        assert!(!confirmation_returns_to_target(Inserting, None, "confirm-1", true));
+    }
+
+    #[test]
+    fn current_task_and_home_cancel_keep_confirmation_and_progress_in_memory() {
+        let harness = Harness::new(FeatureFlags::default());
+        harness
+            .client
+            .history_apply(history_event_task(
+                7,
+                "active",
+                "Review the current page",
+                vec!["reading the page", "checking the open item"],
+            ))
+            .unwrap();
+        let active = harness.client.snapshot().unwrap();
+        let task = active.current_task.as_ref().unwrap();
+        assert_eq!(task.id, "7");
+        assert_eq!(task.state, "active");
+        assert_eq!(task.title, "Review the current page");
+        assert_eq!(task.notes[1], "checking the open item");
+        assert!(task.started_at_ms.is_some());
+        assert!(task.ended_at_ms.is_none());
+
+        harness
+            .client
+            .set_confirm(Some(ConfirmPrompt {
+                id: "confirm-1".into(),
+                summary: "Click the visible item".into(),
+                countdown_s: 10.0,
+            }))
+            .unwrap();
+        assert!(harness.client.snapshot().unwrap().pending_confirm.is_some());
+
+        let cancelled = harness.client.cancel_work().unwrap();
+        assert!(cancelled.pending_confirm.is_none());
+        let task = cancelled.current_task.as_ref().unwrap();
+        assert_eq!(task.state, "stopped");
+        assert!(task.ended_at_ms.is_some());
+
+        harness.client.speech_say("Transient answer").unwrap();
+        assert_eq!(
+            harness.client.snapshot().unwrap().current_answer.as_deref(),
+            Some("Transient answer")
+        );
+        let dismissed = harness.client.dismiss_current_answer().unwrap();
+        assert!(dismissed.current_answer.is_none());
+        harness.finish();
+    }
+
+    #[test]
+    fn escaped_stop_clears_confirmation_and_stops_speech_across_the_ui() {
+        let (harness, state) = Harness::with_speech(FeatureFlags::default());
+        harness
+            .client
+            .set_speech_settings(SpeechSettings {
+                enabled: true,
+                engine: speech::SpeechEngineKind::System,
+                voice: None,
+                rate: 0.6,
+            })
+            .unwrap();
+        harness
+            .client
+            .history_apply(history_event_task(9, "active", "Wait for confirmation", vec![]))
+            .unwrap();
+        harness
+            .client
+            .set_confirm(Some(ConfirmPrompt {
+                id: "confirm-9".into(),
+                summary: "Send the message".into(),
+                countdown_s: 15.0,
+            }))
+            .unwrap();
+        harness.client.speech_say("The current answer").unwrap();
+        eventually(|| state.spoken.lock().unwrap().len() == 1);
+        let stops = state.stops.load(Ordering::SeqCst);
+
+        harness.client.history_apply(HostEvent::Stopped).unwrap();
+        let snapshot = harness.client.snapshot().unwrap();
+        assert!(snapshot.pending_confirm.is_none());
+        assert_eq!(
+            snapshot.current_task.as_ref().map(|task| task.state.as_str()),
+            Some("stopped")
+        );
+        eventually(|| state.stops.load(Ordering::SeqCst) > stops);
+        harness.finish();
+    }
+
+    #[test]
+    fn open_shortcut_requests_focus_of_the_home_task_box() {
+        let harness = Harness::new(FeatureFlags::default());
+        let before = harness.client.snapshot().unwrap().command_box_requests;
+        harness.client.open_command_box().unwrap();
+        assert_eq!(harness.client.snapshot().unwrap().command_box_requests, before + 1);
+        eventually(|| {
+            harness
+                .sink
                 .0
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|event| serde_json::to_string(event).unwrap().contains(marker))
-        );
+                .any(|event| event.kind == "command_box_focus")
+        });
+        harness.finish();
+    }
+
+    #[test]
+    fn data_recipient_changes_invalidate_consent_and_are_listed_in_the_ui() {
+        let harness = Harness::new(FeatureFlags::default());
+        let initial = harness
+            .client
+            .set_disclosure(vec!["planner:google".into()], vec!["planner:google".into()], true)
+            .unwrap();
+        assert!(initial.consented);
+        assert_eq!(initial.disclosure_recipients, vec!["planner:google"]);
+
+        let changed = harness
+            .client
+            .set_disclosure(
+                vec!["live:openai".into(), "planner:google".into()],
+                vec!["planner:google".into()],
+                false,
+            )
+            .unwrap();
+        assert!(!changed.consented);
+        assert!(!changed.screen_shared);
+        assert!(changed.consent_required);
+        assert_eq!(changed.disclosure_recipients, vec!["live:openai", "planner:google"]);
+        assert_eq!(changed.disclosure_accepted_recipients, vec!["planner:google"]);
+        harness.finish();
     }
 
     #[test]
@@ -1881,7 +3291,7 @@ mod runtime_tests {
             opened_by_factory.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(crate::testing::FakeAudioDevice::default()))
         });
-        let disabled = FeatureFlags::default();
+        let disabled = FeatureFlags::disabled();
         let worker = ControllerWorker::start(
             initial_snapshot(None, disabled),
             log.clone(),
@@ -1955,6 +3365,31 @@ mod runtime_tests {
 
         snapshot.live.phase = live::LivePhase::SilentObserving;
         assert!(live_stop_reaches_session(&snapshot));
+    }
+
+    #[test]
+    fn live_resume_requires_session_consent_and_an_active_request() {
+        let mut snapshot = initial_snapshot(None, FeatureFlags::default());
+        snapshot.live.phase = live::LivePhase::Starting;
+        snapshot.live_consented = false;
+        assert!(!should_resume_live(&snapshot));
+
+        snapshot.live_consented = true;
+        assert!(should_resume_live(&snapshot));
+
+        for phase in [
+            live::LivePhase::AwaitingConsent,
+            live::LivePhase::On,
+            live::LivePhase::SilentObserving,
+            live::LivePhase::Interrupted,
+        ] {
+            snapshot.live.phase = phase;
+            assert!(should_resume_live(&snapshot), "{phase:?} should resume");
+        }
+        for phase in [live::LivePhase::Off, live::LivePhase::Failed, live::LivePhase::Stopping] {
+            snapshot.live.phase = phase;
+            assert!(!should_resume_live(&snapshot), "{phase:?} must not resume");
+        }
     }
 
     fn history_event_task(id: i64, state: &str, title: &str, notes: Vec<&str>) -> HostEvent {
@@ -2727,6 +4162,18 @@ mod runtime_tests {
     }
 
     #[test]
+    fn demo_planner_is_limited_to_guide_or_dry_run() {
+        assert_eq!(effective_planner_mode(Some(ModelProvider::Demo), "drive"), "dry-run");
+        assert_eq!(
+            effective_planner_mode(Some(ModelProvider::Demo), "background"),
+            "dry-run"
+        );
+        assert_eq!(effective_planner_mode(Some(ModelProvider::Demo), "guide"), "guide");
+        assert_eq!(effective_planner_mode(Some(ModelProvider::Demo), "dry-run"), "dry-run");
+        assert_eq!(effective_planner_mode(Some(ModelProvider::OpenAi), "drive"), "drive");
+    }
+
+    #[test]
     fn noop_sink_and_system_clock_are_safe_fallbacks() {
         NoopEventSink.publish(BackendEvent {
             protocol_version: runtime::PROTOCOL_VERSION,
@@ -2735,5 +4182,60 @@ mod runtime_tests {
             snapshot: initial_snapshot(None, FeatureFlags::default()),
         });
         assert!(SystemClock.unix_millis() > 0);
+    }
+
+    #[test]
+    fn provider_health_is_sequenced_and_cleared_on_recovery_or_new_submit() {
+        use crate::provider_health::ProviderIssue;
+
+        let harness = Harness::new(FeatureFlags::default());
+        harness.client.provider_health(Some(ProviderIssue::InvalidKey)).unwrap();
+        let first = harness.client.snapshot().unwrap().provider_health.unwrap();
+        assert_eq!(first.kind, "invalidKey");
+        assert!(!first.retryable);
+        assert!(first.can_open_settings);
+        assert_eq!(first.sequence, 1);
+
+        let json = serde_json::to_string(&first).unwrap();
+        assert!(json.contains("\"canOpenSettings\":true"));
+        assert!(!json.contains("api.openai.com"));
+
+        harness.client.provider_health(Some(ProviderIssue::InvalidKey)).unwrap();
+        let repeated = harness.client.snapshot().unwrap().provider_health.unwrap();
+        assert_eq!(repeated.sequence, 2, "a repeated failure must still notify the UI");
+
+        harness
+            .client
+            .session_status(true, Some("HTTP 401 from api.openai.com".into()))
+            .unwrap();
+        harness.client.provider_health(Some(ProviderIssue::Network)).unwrap();
+        assert!(harness.client.snapshot().unwrap().provider_health.unwrap().retryable);
+        harness.client.session_status(true, None).unwrap();
+        let recovered = harness.client.snapshot().unwrap();
+        assert!(recovered.provider_health.is_none());
+        assert!(recovered.session_error.is_none());
+
+        harness
+            .client
+            .session_status(true, Some("stale task error".into()))
+            .unwrap();
+        harness
+            .client
+            .provider_health(Some(ProviderIssue::RateLimited))
+            .unwrap();
+        harness.client.clear_session_error().unwrap();
+        let submitted = harness.client.snapshot().unwrap();
+        assert!(submitted.provider_health.is_none());
+        assert!(submitted.session_error.is_none());
+        assert!(
+            harness
+                .sink
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "provider_health" && event.snapshot.provider_health.is_some())
+        );
+        harness.finish();
     }
 }

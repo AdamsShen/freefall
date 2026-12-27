@@ -16,7 +16,7 @@ use crate::speech::{
     self, SpeechEvent, SpeechFactory, SpeechOutput, SpeechSettings, SpeechStatus, SpeechUi, SpeechVoice,
 };
 use freefall_client_core::host::HostEvent;
-use freefall_protocol::{LiveActivity, LiveState, LiveTranscript};
+use freefall_protocol::{LiveActivity, LiveState, LiveTranscript, TaskId};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -47,18 +47,26 @@ pub struct FeatureFlags {
 impl Default for FeatureFlags {
     fn default() -> Self {
         Self {
-            live_duplex: false,
-            rich_overlay: false,
-            history_v2: false,
+            live_duplex: true,
+            rich_overlay: true,
+            history_v2: true,
         }
     }
 }
 
 impl FeatureFlags {
+    pub fn disabled() -> Self {
+        Self {
+            live_duplex: false,
+            rich_overlay: false,
+            history_v2: false,
+        }
+    }
+
     pub fn parse(spec: Option<&str>) -> Result<Self, String> {
-        let mut flags = Self::default();
+        let mut flags = Self::disabled();
         let Some(spec) = spec.map(str::trim).filter(|spec| !spec.is_empty()) else {
-            return Ok(flags);
+            return Ok(Self::default());
         };
         for name in spec.split(',').map(str::trim).filter(|name| !name.is_empty()) {
             match name {
@@ -84,9 +92,13 @@ pub struct AppSnapshot {
     pub hotkey_spec: String,
     pub hotkey_down: bool,
     pub hotkey_presses: u64,
+    pub command_box_requests: u64,
+    pub shortcuts_ready: bool,
     pub consent_required: bool,
     pub consented: bool,
     pub screen_shared: bool,
+    pub disclosure_recipients: Vec<String>,
+    pub disclosure_accepted_recipients: Vec<String>,
     pub drive_consent_required: bool,
     pub drive_consented: bool,
     pub live_consented: bool,
@@ -99,9 +111,35 @@ pub struct AppSnapshot {
     pub speech: SpeechUi,
     pub connected: bool,
     pub session_error: Option<String>,
+    pub provider_health: Option<crate::provider_health::ProviderHealthUi>,
     pub pending_confirm: Option<ConfirmPrompt>,
+    pub current_task: Option<CurrentTaskUi>,
+    pub current_answer: Option<String>,
+    pub answer_insert: AnswerInsertUi,
     pub model_sees_drawings: bool,
     pub teaching: crate::session::TeachingUi,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnswerInsertUi {
+    #[default]
+    Idle,
+    Inserting,
+    Inserted,
+    Planned,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentTaskUi {
+    pub id: String,
+    pub state: String,
+    pub title: String,
+    pub notes: Vec<String>,
+    pub started_at_ms: Option<u64>,
+    pub ended_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -145,6 +183,12 @@ enum RuntimeCommand {
     DenyConsent {
         reply: SyncSender<AppSnapshot>,
     },
+    SetDisclosure {
+        recipients: Vec<String>,
+        accepted: Vec<String>,
+        covered: bool,
+        reply: SyncSender<AppSnapshot>,
+    },
     RequestDriveConsent {
         reply: SyncSender<Result<AppSnapshot, String>>,
     },
@@ -164,6 +208,12 @@ enum RuntimeCommand {
     SetOverlayReady {
         reply: SyncSender<()>,
     },
+    OpenCommandBox {
+        reply: SyncSender<()>,
+    },
+    SetShortcutsReady {
+        reply: SyncSender<()>,
+    },
     SetTeaching {
         ui: crate::session::TeachingUi,
     },
@@ -173,6 +223,16 @@ enum RuntimeCommand {
     },
     HistoryApply {
         event: HostEvent,
+        reply: SyncSender<()>,
+    },
+    CancelWork {
+        reply: SyncSender<AppSnapshot>,
+    },
+    DismissCurrentAnswer {
+        reply: SyncSender<AppSnapshot>,
+    },
+    AnswerInsertState {
+        state: AnswerInsertUi,
         reply: SyncSender<()>,
     },
     HistoryConfirmation {
@@ -236,6 +296,10 @@ enum RuntimeCommand {
     LiveAudioDiagnostics {
         reply: SyncSender<Vec<AudioDiagnostic>>,
     },
+    SelectMicrophone {
+        device_id: Option<String>,
+        reply: SyncSender<Result<(), String>>,
+    },
     SetSpeechSettings {
         settings: SpeechSettings,
         reply: SyncSender<Result<AppSnapshot, String>>,
@@ -268,6 +332,13 @@ enum RuntimeCommand {
     SessionStatus {
         connected: bool,
         error: Option<String>,
+        reply: SyncSender<()>,
+    },
+    ProviderHealth {
+        issue: Option<crate::provider_health::ProviderIssue>,
+        reply: SyncSender<()>,
+    },
+    ClearSessionError {
         reply: SyncSender<()>,
     },
     SetConfirm {
@@ -393,6 +464,20 @@ impl ControllerClient {
         self.request_snapshot(|reply| RuntimeCommand::DenyConsent { reply })
     }
 
+    pub fn set_disclosure(
+        &self,
+        recipients: Vec<String>,
+        accepted: Vec<String>,
+        covered: bool,
+    ) -> Result<AppSnapshot, String> {
+        self.request_snapshot(|reply| RuntimeCommand::SetDisclosure {
+            recipients,
+            accepted,
+            covered,
+            reply,
+        })
+    }
+
     pub fn request_drive_consent(&self) -> Result<AppSnapshot, String> {
         self.request_snapshot(|reply| RuntimeCommand::RequestDriveConsent { reply })?
     }
@@ -417,6 +502,14 @@ impl ControllerClient {
         self.request_snapshot(|reply| RuntimeCommand::SetOverlayReady { reply })
     }
 
+    pub fn open_command_box(&self) -> Result<(), String> {
+        self.request_snapshot(|reply| RuntimeCommand::OpenCommandBox { reply })
+    }
+
+    pub fn set_shortcuts_ready(&self) -> Result<(), String> {
+        self.request_snapshot(|reply| RuntimeCommand::SetShortcutsReady { reply })
+    }
+
     pub fn teaching_ui(&self, ui: crate::session::TeachingUi) -> Result<(), String> {
         self.commands
             .try_send(RuntimeCommand::SetTeaching { ui })
@@ -434,6 +527,18 @@ impl ControllerClient {
 
     pub fn history_apply(&self, event: HostEvent) -> Result<(), String> {
         self.request_snapshot(|reply| RuntimeCommand::HistoryApply { event, reply })
+    }
+
+    pub fn cancel_work(&self) -> Result<AppSnapshot, String> {
+        self.request_snapshot(|reply| RuntimeCommand::CancelWork { reply })
+    }
+
+    pub fn dismiss_current_answer(&self) -> Result<AppSnapshot, String> {
+        self.request_snapshot(|reply| RuntimeCommand::DismissCurrentAnswer { reply })
+    }
+
+    pub fn answer_insert_state(&self, state: AnswerInsertUi) -> Result<(), String> {
+        self.request_snapshot(|reply| RuntimeCommand::AnswerInsertState { state, reply })
     }
 
     pub fn history_confirmation(&self, confirm_id: impl Into<String>) -> Result<(), String> {
@@ -519,6 +624,10 @@ impl ControllerClient {
         self.request_snapshot(|reply| RuntimeCommand::LiveAudioDiagnostics { reply })
     }
 
+    pub fn select_microphone(&self, device_id: Option<String>) -> Result<(), String> {
+        self.request_snapshot(|reply| RuntimeCommand::SelectMicrophone { device_id, reply })?
+    }
+
     pub fn set_speech_settings(&self, settings: SpeechSettings) -> Result<AppSnapshot, String> {
         self.request_snapshot(|reply| RuntimeCommand::SetSpeechSettings { settings, reply })?
     }
@@ -562,6 +671,14 @@ impl ControllerClient {
         })
     }
 
+    pub fn provider_health(&self, issue: Option<crate::provider_health::ProviderIssue>) -> Result<(), String> {
+        self.request_snapshot(|reply| RuntimeCommand::ProviderHealth { issue, reply })
+    }
+
+    pub fn clear_session_error(&self) -> Result<(), String> {
+        self.request_snapshot(|reply| RuntimeCommand::ClearSessionError { reply })
+    }
+
     pub fn set_confirm(&self, confirm: Option<ConfirmPrompt>) -> Result<(), String> {
         self.request_snapshot(|reply| RuntimeCommand::SetConfirm { confirm, reply })
     }
@@ -603,6 +720,7 @@ struct Runtime {
     speech: Option<SpeechOutput>,
     speech_path: PathBuf,
     system_voices: Vec<SpeechVoice>,
+    provider_health_sequence: u64,
 }
 
 impl Runtime {
@@ -769,6 +887,90 @@ impl Runtime {
         }
     }
 
+    fn observe_host_event(&mut self, event: &HostEvent) {
+        match event {
+            HostEvent::Task {
+                task_id,
+                state,
+                title,
+                notes,
+                ..
+            } => {
+                let now = self.now_ms();
+                let id = match task_id {
+                    TaskId::Int(value) => value.to_string(),
+                    TaskId::Str(value) => value.clone(),
+                };
+                let terminal = matches!(state.as_str(), "done" | "stopped" | "failed");
+                let state = bounded_text(state, 32);
+                let title = bounded_text(title, 500);
+                let notes = notes
+                    .iter()
+                    .take(20)
+                    .map(|note| bounded_text(note, 1_000))
+                    .collect::<Vec<_>>();
+                self.changed("current_task", |snapshot| {
+                    let previous = snapshot.current_task.as_ref();
+                    let new_task = previous.is_none_or(|task| {
+                        task.id != id || (matches!(task.state.as_str(), "done" | "stopped" | "failed") && !terminal)
+                    });
+                    let started_at_ms = previous
+                        .filter(|task| task.id == id)
+                        .and_then(|task| task.started_at_ms)
+                        .or(Some(now));
+                    let ended_at_ms = terminal.then_some(now);
+                    let next = CurrentTaskUi {
+                        id: id.clone(),
+                        state: state.clone(),
+                        title: title.clone(),
+                        notes: notes.clone(),
+                        started_at_ms,
+                        ended_at_ms,
+                    };
+                    let changed = snapshot.current_task.as_ref() != Some(&next)
+                        || (new_task
+                            && (snapshot.current_answer.take().is_some()
+                                || snapshot.answer_insert != AnswerInsertUi::Idle));
+                    if new_task {
+                        snapshot.answer_insert = AnswerInsertUi::Idle;
+                    }
+                    snapshot.current_task = Some(next);
+                    changed
+                });
+            }
+            HostEvent::Stopped => {
+                self.stop_speech();
+                if self.snapshot.pending_confirm.is_some()
+                    || self.snapshot.answer_insert == AnswerInsertUi::Inserting
+                    || self
+                        .snapshot
+                        .current_task
+                        .as_ref()
+                        .is_some_and(|task| matches!(task.state.as_str(), "active" | "queued"))
+                {
+                    let now = self.now_ms();
+                    self.changed("current_task_stopped", |snapshot| {
+                        let had_confirmation = snapshot.pending_confirm.take().is_some();
+                        let insert_changed = snapshot.answer_insert == AnswerInsertUi::Inserting;
+                        if insert_changed {
+                            snapshot.answer_insert = AnswerInsertUi::Failed;
+                        }
+                        let mut task_changed = false;
+                        if let Some(task) = snapshot.current_task.as_mut() {
+                            if matches!(task.state.as_str(), "active" | "queued") {
+                                task.state = "stopped".into();
+                                task.ended_at_ms = Some(now);
+                                task_changed = true;
+                            }
+                        }
+                        had_confirmation || insert_changed || task_changed
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn set_speech_status(&mut self, status: SpeechStatus, error: Option<String>) {
         self.changed("speech_status", |snapshot| {
             let (status, error) = if snapshot.speech.enabled {
@@ -853,6 +1055,7 @@ fn run(
         speech,
         speech_path,
         system_voices,
+        provider_health_sequence: 0,
     };
     if migrated_legacy > 0 || had_unfinished {
         runtime.persist_history();
@@ -913,6 +1116,40 @@ fn run(
                     changed
                 });
                 runtime.log.write("consent_denied", "screen_sent=false");
+                let _ = reply.send(runtime.snapshot.clone());
+            }
+            RuntimeCommand::SetDisclosure {
+                recipients,
+                accepted,
+                covered,
+                reply,
+            } => {
+                if !covered {
+                    runtime.stop_speech();
+                }
+                runtime.changed("data_disclosure", |snapshot| {
+                    let was_accepted = snapshot.consented || snapshot.screen_shared;
+                    let changed = snapshot.disclosure_recipients != recipients
+                        || snapshot.disclosure_accepted_recipients != accepted
+                        || (!covered && was_accepted)
+                        || (covered && !was_accepted);
+                    snapshot.disclosure_recipients = recipients.clone();
+                    snapshot.disclosure_accepted_recipients = accepted.clone();
+                    if covered {
+                        snapshot.consented = true;
+                        snapshot.screen_shared = true;
+                        snapshot.consent_required = false;
+                        snapshot.phase = "shared".into();
+                    } else if was_accepted {
+                        snapshot.consented = false;
+                        snapshot.screen_shared = false;
+                        snapshot.consent_required = true;
+                        snapshot.drive_consent_required = false;
+                        snapshot.drive_consented = false;
+                        snapshot.phase = "awaiting_consent".into();
+                    }
+                    changed
+                });
                 let _ = reply.send(runtime.snapshot.clone());
             }
             RuntimeCommand::RequestDriveConsent { reply } => {
@@ -992,6 +1229,24 @@ fn run(
                 runtime.log.write("overlay_ready", &detail);
                 let _ = reply.send(());
             }
+            RuntimeCommand::OpenCommandBox { reply } => {
+                runtime.changed("command_box_focus", |snapshot| {
+                    snapshot.command_box_requests = snapshot.command_box_requests.saturating_add(1);
+                    true
+                });
+                let _ = reply.send(());
+            }
+            RuntimeCommand::SetShortcutsReady { reply } => {
+                runtime.changed("shortcuts_ready", |snapshot| {
+                    if snapshot.shortcuts_ready {
+                        false
+                    } else {
+                        snapshot.shortcuts_ready = true;
+                        true
+                    }
+                });
+                let _ = reply.send(());
+            }
             RuntimeCommand::SetTeaching { ui } => runtime.changed("teaching", |snapshot| {
                 if snapshot.teaching == ui {
                     return false;
@@ -1001,6 +1256,7 @@ fn run(
             }),
             RuntimeCommand::Log { event, detail } => runtime.log.write(&event, &detail),
             RuntimeCommand::HistoryApply { event, reply } => {
+                runtime.observe_host_event(&event);
                 if !runtime.snapshot.features.history_v2 {
                     let _ = reply.send(());
                     continue;
@@ -1010,6 +1266,48 @@ fn run(
                 if runtime.history.records() != before {
                     runtime.persist_history();
                 }
+                let _ = reply.send(());
+            }
+            RuntimeCommand::CancelWork { reply } => {
+                runtime.stop_speech();
+                let now = runtime.now_ms();
+                runtime.changed("work_cancelled", |snapshot| {
+                    let had_confirmation = snapshot.pending_confirm.take().is_some();
+                    let insert_changed = snapshot.answer_insert == AnswerInsertUi::Inserting;
+                    if insert_changed {
+                        snapshot.answer_insert = AnswerInsertUi::Failed;
+                    }
+                    let task_changed = snapshot.current_task.as_mut().is_some_and(|task| {
+                        if matches!(task.state.as_str(), "active" | "queued") {
+                            task.state = "stopped".into();
+                            task.ended_at_ms = Some(now);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    had_confirmation || insert_changed || task_changed
+                });
+                let _ = reply.send(runtime.snapshot.clone());
+            }
+            RuntimeCommand::DismissCurrentAnswer { reply } => {
+                runtime.changed("current_answer_dismissed", |snapshot| {
+                    let had_answer = snapshot.current_answer.take().is_some();
+                    let reset_insert = snapshot.answer_insert != AnswerInsertUi::Idle;
+                    snapshot.answer_insert = AnswerInsertUi::Idle;
+                    had_answer || reset_insert
+                });
+                let _ = reply.send(runtime.snapshot.clone());
+            }
+            RuntimeCommand::AnswerInsertState { state, reply } => {
+                runtime.changed("answer_insert", |snapshot| {
+                    if snapshot.answer_insert == state {
+                        false
+                    } else {
+                        snapshot.answer_insert = state;
+                        true
+                    }
+                });
                 let _ = reply.send(());
             }
             RuntimeCommand::HistoryConfirmation { confirm_id, reply } => {
@@ -1177,6 +1475,14 @@ fn run(
                 }
                 let _ = reply.send(diagnostics);
             }
+            RuntimeCommand::SelectMicrophone { device_id, reply } => {
+                let result = runtime
+                    .audio
+                    .as_ref()
+                    .map(|audio| audio.select_microphone(device_id.as_deref()))
+                    .unwrap_or(Ok(()));
+                let _ = reply.send(result);
+            }
             RuntimeCommand::SetSpeechSettings { settings, reply } => {
                 if let Err(error) = settings.validate() {
                     let _ = reply.send(Err(error));
@@ -1273,6 +1579,15 @@ fn run(
                 let _ = reply.send(runtime.snapshot.clone());
             }
             RuntimeCommand::SpeechSay { text, reply } => {
+                runtime.changed("current_answer", |snapshot| {
+                    if snapshot.current_answer.as_deref() == Some(text.as_str()) {
+                        false
+                    } else {
+                        snapshot.current_answer = Some(bounded_text(&text, 120_000));
+                        snapshot.answer_insert = AnswerInsertUi::Idle;
+                        true
+                    }
+                });
                 runtime.speech_say(&text);
                 let _ = reply.send(());
             }
@@ -1305,12 +1620,39 @@ fn run(
                     runtime.stop_speech();
                 }
                 runtime.changed("session_status", |snapshot| {
-                    let changed = snapshot.connected != connected || snapshot.session_error != error;
+                    let mut changed = snapshot.connected != connected || snapshot.session_error != error;
                     snapshot.connected = connected;
                     snapshot.session_error = error;
+                    if !connected || snapshot.session_error.is_none() {
+                        changed |= snapshot.provider_health.take().is_some();
+                    }
                     if !connected {
                         snapshot.pending_confirm = None;
                     }
+                    changed
+                });
+                let _ = reply.send(());
+            }
+            RuntimeCommand::ProviderHealth { issue, reply } => {
+                let health = issue.map(|issue| {
+                    runtime.provider_health_sequence = runtime.provider_health_sequence.saturating_add(1);
+                    crate::provider_health::ProviderHealthUi::from_issue(issue, runtime.provider_health_sequence)
+                });
+                runtime.changed("provider_health", |snapshot| {
+                    if snapshot.provider_health == health {
+                        false
+                    } else {
+                        snapshot.provider_health = health;
+                        true
+                    }
+                });
+                let _ = reply.send(());
+            }
+            RuntimeCommand::ClearSessionError { reply } => {
+                runtime.changed("session_error_cleared", |snapshot| {
+                    let changed = snapshot.session_error.is_some() || snapshot.provider_health.is_some();
+                    snapshot.session_error = None;
+                    snapshot.provider_health = None;
                     changed
                 });
                 let _ = reply.send(());
@@ -1352,6 +1694,10 @@ fn run(
             }
         }
     }
+}
+
+fn bounded_text(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect::<String>().trim().to_string()
 }
 
 struct EventLog {
