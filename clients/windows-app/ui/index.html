@@ -1120,6 +1120,26 @@
         <p id="startup-registration-result" class="result" aria-live="polite" hidden></p>
       </section>
 
+      <section id="update-card" class="card" data-pane="system">
+        <div>
+          <p class="eyebrow" data-i18n="update.eyebrow">更新</p>
+          <h2 data-i18n="update.title">检查 Freefall 新版本</h2>
+          <p class="copy" data-i18n="update.body">由本机 brain 查询已签名的发布清单，下载后校验 SHA-256 与发布者签名；没有签名或不是新版的更新一律拒绝。安装前需要你确认。</p>
+        </div>
+        <label class="capture-toggle">
+          <input id="update-daily-check" type="checkbox" />
+          <span data-i18n="update.daily">每天自动检查一次</span>
+        </label>
+        <div class="actions">
+          <button id="update-check" data-i18n="update.check">检查更新</button>
+          <button id="update-download" data-i18n="update.download">下载并校验</button>
+          <button id="update-install" data-i18n="update.install">安装</button>
+          <button id="update-rollback" data-i18n="update.rollback">回退到上一版本</button>
+        </div>
+        <p id="update-state" class="copy" aria-live="polite"></p>
+        <p id="update-result" class="result" aria-live="polite" hidden></p>
+      </section>
+
       <section class="card shortcut-card" data-pane="system">
         <div>
           <p class="eyebrow" data-i18n="shortcuts.eyebrow">全局快捷键</p>

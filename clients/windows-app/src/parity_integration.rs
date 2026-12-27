@@ -79,3 +79,74 @@ pub(crate) async fn ollama_cancel(app: AppHandle) -> Result<ollama_lifecycle::Li
         .await.map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+pub(crate) fn update_status(state: State<'_, AppState>) -> update_manager::UpdateState {
+    state.updates.state()
+}
+
+#[tauri::command]
+pub(crate) fn update_daily(state: State<'_, AppState>, enabled: bool) -> Result<update_manager::UpdateState, String> {
+    Ok(state.updates.set_daily_opt_in(enabled))
+}
+
+#[tauri::command]
+pub(crate) async fn update_check(app: AppHandle) -> Result<update_manager::UpdateState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = python_runtime().ok_or("The bundled update runtime is unavailable")?;
+        app.state::<AppState>().updates.check(&runtime)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn update_download(app: AppHandle) -> Result<update_manager::UpdateState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = python_runtime().ok_or("The bundled update runtime is unavailable")?;
+        app.state::<AppState>().updates.download(&runtime)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn update_install(app: AppHandle) -> Result<update_manager::UpdateState, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().updates.install())
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn update_rollback(app: AppHandle) -> Result<update_manager::UpdateState, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().updates.rollback())
+        .await.map_err(|error| error.to_string())?
+}
+
+/// The opt-in daily update check, like the Mac client's `dailyTick`: it only
+/// runs while the setting is on and at most once a day, and never while a
+/// task is under way.
+pub(crate) fn spawn_update_daily_check(app: AppHandle) {
+    let _ = thread::Builder::new()
+        .name("freefall-update-daily".into())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(60 * 60));
+            let state = app.state::<AppState>();
+            if !state.updates.should_daily_check(now_epoch()) {
+                continue;
+            }
+            let snapshot = match state.controller.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(_) => continue,
+            };
+            if snapshot.current_task.is_some() {
+                continue;
+            }
+            let runtime = match python_runtime() {
+                Some(runtime) => runtime,
+                None => continue,
+            };
+            let _ = state.updates.check(&runtime);
+        });
+}
+
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

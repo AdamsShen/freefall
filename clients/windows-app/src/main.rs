@@ -135,6 +135,7 @@ struct AppState {
     pointer_tolerance: Arc<pointer_tolerance::PointerToleranceStore>,
     chatgpt_sign_in: Arc<chatgpt_plan::ChatGptSignIn>,
     ollama: Arc<ollama_lifecycle::OllamaLifecycle>,
+    updates: Arc<update_manager::UpdateManager>,
     last_connection: Arc<Mutex<Option<ConnectionSettings>>>,
     orb_position: compact_orb::PositionStore,
 }
@@ -2859,6 +2860,12 @@ fn main() {
             parity_integration::ollama_start,
             parity_integration::ollama_pull,
             parity_integration::ollama_cancel,
+            parity_integration::update_status,
+            parity_integration::update_daily,
+            parity_integration::update_check,
+            parity_integration::update_download,
+            parity_integration::update_install,
+            parity_integration::update_rollback,
             get_snapshot,
             privacy_capture_policy,
             shortcut_settings_get,
@@ -3020,6 +3027,10 @@ fn main() {
                 )),
                 chatgpt_sign_in: Arc::new(chatgpt_plan::ChatGptSignIn::new()),
                 ollama: Arc::new(ollama_lifecycle::OllamaLifecycle::new(parity_integration::python_runtime())),
+                updates: Arc::new(update_manager::UpdateManager::new(
+                    HistoryStore::default_path().parent().unwrap_or(Path::new(".")).to_path_buf(),
+                    env!("CARGO_PKG_VERSION"),
+                )),
                 last_connection: Arc::new(Mutex::new(None)),
                 orb_position: compact_orb::PositionStore::new(compact_orb::PositionStore::default_path()),
             };
@@ -3035,6 +3046,7 @@ fn main() {
             if !probe_run {
                 spawn_auto_connect(app_state.clone(), DEFAULT_BRAIN_URL.into());
             }
+            parity_integration::spawn_update_daily_check(app.handle().clone());
             if let Some(error) = &feature_error {
                 let _ = controller.log("features_refused", error);
             }

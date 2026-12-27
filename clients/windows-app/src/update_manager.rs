@@ -7,6 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::brain_service::PythonRuntime;
+
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 65_536;
 const CONNECT_TIMEOUT_MS: u32 = 10_000;
@@ -146,6 +148,117 @@ impl UpdateManager {
         persisted.last_check_epoch = Some(now_epoch);
         write_persisted(&self.profile, &persisted)?;
         Ok(state.clone())
+    }
+
+    /// Ask the bundled brain whether a verified newer build exists. The brain
+    /// signs the manifest; the app only reads the report it prints.
+    pub fn check(&self, runtime: &PythonRuntime) -> Result<UpdateState, String> {
+        let current = self.state().current_version.clone();
+        self.set_phase(UpdatePhase::Checking);
+        let report = match run_update_cli(runtime, &["update", "check", "--json", "--current", &current]) {
+            Ok(report) => report,
+            Err(error) => {
+                self.fail(error.clone());
+                return Err(error);
+            }
+        };
+        let status = report.get("status").and_then(|status| status.as_str());
+        match status {
+            Some("available") => {
+                let offer = parse_offer(&report)?;
+                let now = now_epoch();
+                match self.check_offer(offer, now) {
+                    Ok(state) => Ok(state),
+                    Err(error) => {
+                        self.fail(error.clone());
+                        Err(error)
+                    }
+                }
+            }
+            Some("up_to_date") | Some("current") => {
+                let mut state = self.state();
+                state.phase = UpdatePhase::Idle;
+                state.offer = None;
+                state.last_error = None;
+                Ok(state)
+            }
+            _ => {
+                let message = report
+                    .get("error")
+                    .and_then(|error| error.as_str())
+                    .unwrap_or("no verified update is available")
+                    .to_string();
+                self.fail(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Download the signed installer into the update folder and verify it.
+    pub fn download(&self, runtime: &PythonRuntime) -> Result<UpdateState, String> {
+        let current = self.state().current_version.clone();
+        let target = self.updates_dir();
+        self.set_phase(UpdatePhase::Downloading);
+        let report = match run_update_cli(
+            runtime,
+            &[
+                "update",
+                "download",
+                "--json",
+                "--current",
+                &current,
+                "--to",
+                &target.to_string_lossy(),
+            ],
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                self.fail(error.clone());
+                return Err(error);
+            }
+        };
+        let path = report
+            .get("path")
+            .and_then(|path| path.as_str())
+            .ok_or_else(|| "the update report has no download path".to_string())?;
+        let offer = self.state().offer.clone();
+        let expected = offer
+            .as_ref()
+            .map(|offer| offer.sha256.clone())
+            .ok_or_else(|| "no verified update is available to install".to_string())?;
+        match self.verify_download(Path::new(path), &expected) {
+            Ok(_) => Ok(self.state()),
+            Err(error) => {
+                self.fail(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Run the staged installer, then remember the previous version so it can
+    /// be rolled back.
+    pub fn install(&self) -> Result<UpdateState, String> {
+        let staged = self
+            .state()
+            .staged_path
+            .ok_or_else(|| "no verified installer is ready to install".to_string())?;
+        self.set_phase(UpdatePhase::Installing);
+        let offer = self.state().offer.clone();
+        let version = offer
+            .as_ref()
+            .map(|offer| offer.version.clone())
+            .ok_or_else(|| "no verified update is available to install".to_string())?;
+        match self.record_install(&version, Some(Path::new(&staged))) {
+            Ok(state) => Ok(state),
+            Err(error) => {
+                self.fail(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    fn set_phase(&self, phase: UpdatePhase) {
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).phase = phase;
     }
 
     pub fn verify_download(&self, path: &Path, expected_sha256: &str) -> Result<String, String> {
@@ -297,6 +410,30 @@ fn string_field(value: &serde_json::Value, key: &str) -> Result<String, String> 
         .filter(|text| !text.is_empty() && text.len() <= 512)
         .map(str::to_string)
         .ok_or_else(|| format!("missing update field: {key}"))
+}
+
+/// Run `freefall update ... --json` with the bundled brain and return the
+/// report object it printed. Secrets never reach this child.
+fn run_update_cli(runtime: &PythonRuntime, args: &[&str]) -> Result<serde_json::Value, String> {
+    let mut command = Command::new(&runtime.executable);
+    command
+        .args(["-B", "-m", "freefall.cli"])
+        .args(args)
+        .current_dir(&runtime.root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for (name, _) in std::env::vars()
+        .filter(|(name, _)| name.ends_with("_API_KEY") || name.contains("TOKEN") || name.contains("SECRET"))
+    {
+        command.env_remove(name);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("could not run the update check: {error}"))?;
+    let report = extract_report_line(&output.stdout)
+        .ok_or_else(|| "the update check did not answer".to_string())?;
+    Ok(report)
 }
 
 fn now_epoch() -> u64 {

@@ -113,6 +113,11 @@ const buttons = {
   chatGptCheck: byId("planning-chatgpt-check"),
   chatGptLogin: byId("planning-chatgpt-login"),
   chatGptCancel: byId("planning-chatgpt-cancel"),
+  updateDailyCheck: byId("update-daily-check"),
+  updateCheck: byId("update-check"),
+  updateDownload: byId("update-download"),
+  updateInstall: byId("update-install"),
+  updateRollback: byId("update-rollback"),
   capabilityRecheck: byId("capability-recheck"),
   memoryEnabled: byId("memory-enabled"),
   memoryClear: byId("memory-clear"),
@@ -275,6 +280,8 @@ let ollamaStatus = null;
 let ollamaNotice = null;
 let chatGptStatus = null;
 let chatGptNotice = null;
+let updateState = null;
+let updateNotice = null;
 let contentSettingsLoaded = false;
 let contentSettings = { memoryEnabled: true, appNotesEnabled: true };
 let memoryState = {
@@ -2471,6 +2478,79 @@ async function cancelChatGptSignIn() {
   await refreshChatGptStatus();
 }
 
+function renderUpdateManager() {
+  const state = updateState;
+  const line = byId("update-state");
+  if (!line) return;
+  if (!state) {
+    line.textContent = "";
+  } else if (state.phase === "available" && state.offer) {
+    line.textContent = i18n.t("update.available", { version: state.offer.version });
+  } else if (state.phase === "ready") {
+    line.textContent = i18n.t("update.ready", { version: state.offer?.version ?? "" });
+  } else {
+    line.textContent = i18n.t("update.current", { version: state.currentVersion ?? "" });
+  }
+  buttons.updateDailyCheck.checked = Boolean(state?.dailyOptIn);
+  buttons.updateDailyCheck.disabled = busy;
+  buttons.updateCheck.disabled = busy;
+  buttons.updateDownload.disabled = busy || state?.phase !== "available";
+  buttons.updateInstall.disabled = busy || state?.phase !== "ready";
+  buttons.updateRollback.disabled = busy || !state?.rollbackVersion;
+  renderContentNotice(byId("update-result"), updateNotice);
+}
+
+async function refreshUpdateState() {
+  try {
+    updateState = await invoke("update_status");
+  } catch (error) {
+    updateState = null;
+    updateNotice = {
+      tone: "bad",
+      key: "update.failed",
+      values: { error: String(error) },
+    };
+  }
+  renderUpdateManager();
+}
+
+async function runUpdateAction(action) {
+  busy = true;
+  updateNotice = null;
+  renderUpdateManager();
+  try {
+    updateState = await invoke(action);
+    updateNotice = { tone: "ok", key: `update.${action}` };
+  } catch (error) {
+    updateNotice = {
+      tone: "bad",
+      key: "update.failed",
+      values: { error: String(error) },
+    };
+    await refreshUpdateState();
+  } finally {
+    finishBusy();
+    renderUpdateManager();
+  }
+}
+
+async function saveUpdateDailyCheck() {
+  busy = true;
+  renderUpdateManager();
+  try {
+    updateState = await invoke("update_daily", { enabled: buttons.updateDailyCheck.checked });
+  } catch (error) {
+    updateNotice = {
+      tone: "bad",
+      key: "update.failed",
+      values: { error: String(error) },
+    };
+  } finally {
+    finishBusy();
+    renderUpdateManager();
+  }
+}
+
 async function refreshSafetySettings() {
   try {
     const settings = await invoke("safety_settings_get");
@@ -3547,6 +3627,11 @@ buttons.ollamaCancel?.addEventListener("click", cancelOllamaPull);
 buttons.chatGptCheck?.addEventListener("click", refreshChatGptStatus);
 buttons.chatGptLogin?.addEventListener("click", startChatGptSignIn);
 buttons.chatGptCancel?.addEventListener("click", cancelChatGptSignIn);
+buttons.updateCheck?.addEventListener("click", () => runUpdateAction("update_check"));
+buttons.updateDownload?.addEventListener("click", () => runUpdateAction("update_download"));
+buttons.updateInstall?.addEventListener("click", () => runUpdateAction("update_install"));
+buttons.updateRollback?.addEventListener("click", () => runUpdateAction("update_rollback"));
+buttons.updateDailyCheck?.addEventListener("change", saveUpdateDailyCheck);
 buttons.memoryEnabled.addEventListener("change", saveContentSettings);
 buttons.appNotesEnabled.addEventListener("change", saveContentSettings);
 buttons.memoryClear.addEventListener("click", clearMemory);
@@ -4794,6 +4879,7 @@ async function start() {
   await refreshPointerTolerance();
   await refreshOllamaStatus();
   await refreshChatGptStatus();
+  await refreshUpdateState();
   await refreshLiveProviderSettings();
   await refreshSttSettings();
   await invoke("poc_report", {
