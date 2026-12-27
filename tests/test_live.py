@@ -24,6 +24,25 @@ from freefall.live.qwen import QwenOmniBackend
 from freefall.server.session import Session
 from freefall.types import Frame
 
+
+@pytest.mark.parametrize(
+    ("spec", "vendor", "planner_env", "live_env"),
+    [
+        ("gemini-live:gemini-live-1", "gemini", "GEMINI_API_KEY", "FREEFALL_APP_LIVE_GEMINI_API_KEY"),
+        ("openai-realtime:gpt-realtime-2.1", "openai", "OPENAI_API_KEY", "FREEFALL_APP_LIVE_OPENAI_API_KEY"),
+        ("qwen:qwen3.8-omni-flash-realtime", "dashscope", "DASHSCOPE_API_KEY", "FREEFALL_APP_LIVE_DASHSCOPE_API_KEY"),
+    ],
+)
+def test_live_key_is_independent_of_the_app_planner_key(monkeypatch, spec, vendor, planner_env, live_env):
+    monkeypatch.setenv(planner_env, "planner-key")
+    monkeypatch.setenv(live_env, "live-key")
+    cfg = Config()
+
+    assert cfg.api_key(vendor) == "planner-key"
+    assert cfg.live_api_key(vendor) == "live-key"
+    assert make_backend(spec, cfg)._key == "live-key"
+
+
 FIXTURE = [
     dict(role="AXStaticText", value="Fixture", x=907, y=526, w=54, h=20),
     dict(role="AXTextField", placeholder="Search", id="search-field", x=907, y=558, w=259, h=20),

@@ -21,9 +21,9 @@ fn credential_target(provider: LiveProvider) -> &'static str {
 
 fn environment_name(provider: LiveProvider) -> &'static str {
     match provider {
-        LiveProvider::GeminiLive => "GEMINI_API_KEY",
-        LiveProvider::OpenAiRealtime => "OPENAI_API_KEY",
-        LiveProvider::QwenOmni => "DASHSCOPE_API_KEY",
+        LiveProvider::GeminiLive => "FREEFALL_APP_LIVE_GEMINI_API_KEY",
+        LiveProvider::OpenAiRealtime => "FREEFALL_APP_LIVE_OPENAI_API_KEY",
+        LiveProvider::QwenOmni => "FREEFALL_APP_LIVE_DASHSCOPE_API_KEY",
     }
 }
 
@@ -125,85 +125,17 @@ fn validate_api_key(provider: LiveProvider, api_key: &str) -> Result<String, Str
 
 #[cfg(windows)]
 fn write_secret(target: &str, secret: &str) -> Result<(), String> {
-    use windows::Win32::Security::Credentials::{
-        CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredWriteW,
-    };
-    use windows::core::PWSTR;
-
-    let mut target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut blob = secret.as_bytes().to_vec();
-    let credential = CREDENTIALW {
-        Flags: CRED_FLAGS(0),
-        Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR(target.as_mut_ptr()),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        ..Default::default()
-    };
-    let result = unsafe { CredWriteW(&credential, 0) };
-    blob.fill(0);
-    target.fill(0);
-    result.map_err(|error| format!("Windows Credential Manager save failed: {error}"))
+    crate::credentials::write_secret(target, secret)
 }
 
 #[cfg(windows)]
 fn read_secret(target: &str) -> Result<Option<String>, String> {
-    use windows::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredFree, CredReadW};
-    use windows::core::PCWSTR;
-
-    let target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut credential = std::ptr::null_mut();
-    if unsafe { CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0), &mut credential) }.is_err() {
-        return Ok(None);
-    }
-    if credential.is_null() {
-        return Ok(None);
-    }
-    let mut secret = unsafe {
-        let blob = std::slice::from_raw_parts((*credential).CredentialBlob, (*credential).CredentialBlobSize as usize);
-        blob.to_vec()
-    };
-    unsafe {
-        CredFree(credential.cast());
-    }
-    let decoded = String::from_utf8(secret.clone()).ok();
-    secret.fill(0);
-    Ok(decoded.filter(|value| !value.is_empty()))
+    crate::credentials::read_secret(target)
 }
 
 #[cfg(windows)]
 fn delete_secret(target: &str) -> Result<(), String> {
-    use windows::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
-    use windows::core::PCWSTR;
-
-    let target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0)) } {
-        Ok(()) => Ok(()),
-        Err(_) if read_secret_blob(&target).is_none() => Ok(()),
-        Err(error) => Err(format!("Windows Credential Manager clear failed: {error}")),
-    }
-}
-
-#[cfg(windows)]
-fn read_secret_blob(target: &[u16]) -> Option<Vec<u8>> {
-    use windows::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW};
-    use windows::core::PCWSTR;
-
-    let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
-    if unsafe { CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0), &mut credential) }.is_err() {
-        return None;
-    }
-    if credential.is_null() {
-        return None;
-    }
-    let blob = unsafe {
-        let value = std::slice::from_raw_parts((*credential).CredentialBlob, (*credential).CredentialBlobSize as usize)
-            .to_vec();
-        CredFree(credential.cast());
-        value
-    };
-    Some(blob)
+    crate::credentials::delete_secret(target)
 }
 
 #[cfg(all(test, windows))]
@@ -259,8 +191,17 @@ mod tests {
         assert_eq!(targets.len(), 3);
         assert_ne!(targets[0], targets[1]);
         assert_ne!(targets[1], targets[2]);
-        assert_eq!(environment_name(LiveProvider::GeminiLive), "GEMINI_API_KEY");
-        assert_eq!(environment_name(LiveProvider::OpenAiRealtime), "OPENAI_API_KEY");
-        assert_eq!(environment_name(LiveProvider::QwenOmni), "DASHSCOPE_API_KEY");
+        assert_eq!(
+            environment_name(LiveProvider::GeminiLive),
+            "FREEFALL_APP_LIVE_GEMINI_API_KEY"
+        );
+        assert_eq!(
+            environment_name(LiveProvider::OpenAiRealtime),
+            "FREEFALL_APP_LIVE_OPENAI_API_KEY"
+        );
+        assert_eq!(
+            environment_name(LiveProvider::QwenOmni),
+            "FREEFALL_APP_LIVE_DASHSCOPE_API_KEY"
+        );
     }
 }

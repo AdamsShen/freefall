@@ -516,24 +516,39 @@ fn brain_command(
     owner_token: &str,
     extra_env: &[(String, String)],
 ) -> Result<Command, String> {
+    let app_provider = extra_env
+        .iter()
+        .find(|(key, _)| key == crate::model_settings::BRAIN_PROVIDER_ENV)
+        .map(|(_, value)| value.as_str());
     let mut command = Command::new(&runtime.executable);
+    command.args([
+        "-m",
+        "freefall.cli",
+        "serve",
+        "--host",
+        &addr.ip().to_string(),
+        "--port",
+        &addr.port().to_string(),
+        "--only-named-hosted",
+    ]);
+    if let Some(provider) = app_provider {
+        command.args(["--app-provider", provider]);
+    }
     command
-        .args([
-            "-m",
-            "freefall.cli",
-            "serve",
-            "--host",
-            &addr.ip().to_string(),
-            "--port",
-            &addr.port().to_string(),
-            "--only-named-hosted",
-        ])
         .current_dir(&runtime.root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for inherited in std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| should_scrub_inherited_key(&name.to_string_lossy()))
+    {
+        command.env_remove(inherited);
+    }
     for (key, value) in extra_env {
-        command.env(key, value);
+        if key != crate::model_settings::BRAIN_PROVIDER_ENV {
+            command.env(key, value);
+        }
     }
     command
         .env("FREEFALL_EXIT_WITH_APP", "1")
@@ -541,6 +556,10 @@ fn brain_command(
         .env(owner::TOKEN_ENV, owner_token);
     hide_console(&mut command);
     Ok(command)
+}
+
+fn should_scrub_inherited_key(name: &str) -> bool {
+    name.to_ascii_uppercase().ends_with("_API_KEY")
 }
 
 fn validate_extra_env(extra_env: &[(String, String)]) -> Result<(), String> {
@@ -988,6 +1007,36 @@ mod tests {
         assert!(envs.contains(&("PYTHONUNBUFFERED".into(), Some("1".into()))));
         assert!(!args.iter().any(|arg| arg.contains(&token)));
         assert!(!args.iter().any(|arg| arg.contains("AIza-secret-test")));
+    }
+
+    #[test]
+    fn app_provider_becomes_a_flag_and_keys_are_not_inherited() {
+        let runtime = PythonRuntime {
+            executable: PathBuf::from("python.exe"),
+            root: PathBuf::from(r"E:\repo"),
+            bundled: false,
+        };
+        let addr: SocketAddr = "127.0.0.1:8766".parse().unwrap();
+        let extra = vec![
+            (
+                crate::model_settings::BRAIN_PROVIDER_ENV.into(),
+                "deepseek:deepseek-flash".into(),
+            ),
+            ("DEEPSEEK_API_KEY".into(), "secret".into()),
+        ];
+        let command = brain_command(&runtime, addr, &"a".repeat(64), &extra).unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--app-provider", "deepseek:deepseek-flash"])
+        );
+        assert!(command.get_envs().any(|(key, _)| key == "DEEPSEEK_API_KEY"));
+        assert!(should_scrub_inherited_key("OPENAI_API_KEY"));
+        assert!(should_scrub_inherited_key("google_api_key"));
+        assert!(!should_scrub_inherited_key("PATH"));
     }
 
     #[test]

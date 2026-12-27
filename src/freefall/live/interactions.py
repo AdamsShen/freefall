@@ -442,7 +442,7 @@ def create(model: str, config, **kw) -> GeminiInteractionsBackend:
     kw.pop("speak", None)  # the model always answers by voice
     return GeminiInteractionsBackend(
         model or DEFAULT_MODEL,
-        api_key=config.api_key("gemini"),
+        api_key=config.live_api_key("gemini"),
         base_url=config.base_url("gemini") or DEFAULT_BASE_URL,
         **kw,
     )

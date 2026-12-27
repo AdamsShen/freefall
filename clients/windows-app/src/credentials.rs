@@ -53,18 +53,19 @@ pub fn clear_openai_key() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn write_secret(target: &str, secret: &str) -> Result<(), String> {
+pub(crate) fn write_secret(target: &str, secret: &str) -> Result<(), String> {
     use windows::Win32::Security::Credentials::{
         CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredWriteW,
     };
     use windows::core::PWSTR;
 
-    let mut target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let _guard = credential_io();
+    let target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
     let mut blob = secret.as_bytes().to_vec();
     let credential = CREDENTIALW {
         Flags: CRED_FLAGS(0),
         Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR(target.as_mut_ptr()),
+        TargetName: PWSTR(target.as_ptr() as *mut u16),
         CredentialBlobSize: blob.len() as u32,
         CredentialBlob: blob.as_mut_ptr(),
         Persist: CRED_PERSIST_LOCAL_MACHINE,
@@ -72,15 +73,22 @@ fn write_secret(target: &str, secret: &str) -> Result<(), String> {
     };
     let result = unsafe { CredWriteW(&credential, 0) };
     blob.fill(0);
-    target.fill(0);
-    result.map_err(|error| format!("Windows Credential Manager save failed: {error}"))
+    result.map_err(|error| format!("Windows Credential Manager save failed: {error}"))?;
+    for _ in 0..20 {
+        if read_secret_target(&target).as_deref() == Some(secret.as_bytes()) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err("Windows Credential Manager did not confirm the saved key".into())
 }
 
 #[cfg(windows)]
-fn read_secret(target: &str) -> Result<Option<String>, String> {
+pub(crate) fn read_secret(target: &str) -> Result<Option<String>, String> {
     use windows::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredFree, CredReadW};
     use windows::core::PCWSTR;
 
+    let _guard = credential_io();
     let target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
     let mut credential = std::ptr::null_mut();
     if unsafe { CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0), &mut credential) }.is_err() {
@@ -100,16 +108,34 @@ fn read_secret(target: &str) -> Result<Option<String>, String> {
 }
 
 #[cfg(windows)]
-fn delete_secret(target: &str) -> Result<(), String> {
+pub(crate) fn delete_secret(target: &str) -> Result<(), String> {
     use windows::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
     use windows::core::PCWSTR;
 
+    let _guard = credential_io();
     let target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
     match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, Some(0)) } {
-        Ok(()) => Ok(()),
+        Ok(()) => settle_deleted(&target),
         Err(_) if read_secret_target(&target).is_none() => Ok(()),
         Err(error) => Err(format!("Windows Credential Manager clear failed: {error}")),
     }
+}
+
+#[cfg(windows)]
+fn credential_io() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(windows)]
+fn settle_deleted(target: &[u16]) -> Result<(), String> {
+    for _ in 0..20 {
+        if read_secret_target(target).is_none() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err("Windows Credential Manager still reports the cleared key".into())
 }
 
 #[cfg(windows)]

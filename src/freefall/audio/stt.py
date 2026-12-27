@@ -426,11 +426,12 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == LOCAL_VENDOR:
         return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
     if vendor in {"openai", "groq", "openai-compatible"}:
-        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
+        key = config.stt_api_key(vendor) if vendor == "openai" else config.api_key(vendor)
+        return OpenAITranscription(model, key, config.base_url(vendor), vendor, language)
     if vendor == "deepseek":
-        return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
+        return DeepSeekTranscription(config.stt_api_key("deepseek"), config.base_url("deepseek"))
     if is_local(spec):
         return LocalTranscription(spec, normalize_language(language))
     if vendor == "gemini":
-        return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
+        return GeminiTranscription(model, config.stt_api_key("gemini"), config.base_url("gemini"), language)
     raise ValueError(f"unknown STT {spec!r}")

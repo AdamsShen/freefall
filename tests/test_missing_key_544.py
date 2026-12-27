@@ -94,6 +94,23 @@ def test_the_missing_key_fix_fits_the_clients_platform(monkeypatch, platform, me
     asyncio.run(run())
 
 
+def test_windows_app_missing_key_points_to_the_in_app_model_service(monkeypatch):
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("FREEFALL_APP_KEYS", "")
+
+    async def run():
+        cfg = Config(provider="openrouter:google/gemini-3.1-flash-lite", decider="local")
+        async with _session(cfg, "dry-run") as (ws, s):
+            s.platform = "windows"
+            await _send(ws, "input.text.append", text="write a short reply to this email")
+            assert await _next_error(ws) == {
+                "code": "missing_key",
+                "message": "No key for OpenRouter. Paste it in Settings > Model Service.",
+            }
+
+    asyncio.run(run())
+
+
 def test_keyless_local_model_is_not_refused(monkeypatch):
     _clear_keys(monkeypatch)
 

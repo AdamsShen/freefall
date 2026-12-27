@@ -243,7 +243,7 @@ class OpenAIRealtimeBackend:
 def create(model: str, config, **kw) -> OpenAIRealtimeBackend:
     return OpenAIRealtimeBackend(
         model or "gpt-realtime-2.1",
-        api_key=config.api_key("openai"),
+        api_key=config.live_api_key("openai"),
         base_url=config.base_url("openai") or "https://api.openai.com/v1",
         **kw,
     )

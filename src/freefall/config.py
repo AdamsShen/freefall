@@ -43,6 +43,18 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "dexter": ["FREEFALL_DEXTER_KEY"],
 }
 
+APP_LIVE_KEY_ENVS: dict[str, str] = {
+    "gemini": "FREEFALL_APP_LIVE_GEMINI_API_KEY",
+    "openai": "FREEFALL_APP_LIVE_OPENAI_API_KEY",
+    "dashscope": "FREEFALL_APP_LIVE_DASHSCOPE_API_KEY",
+}
+
+APP_STT_KEY_ENVS: dict[str, str] = {
+    "openai": "FREEFALL_APP_STT_OPENAI_API_KEY",
+    "gemini": "FREEFALL_APP_STT_GEMINI_API_KEY",
+    "deepseek": "FREEFALL_APP_STT_DEEPSEEK_API_KEY",
+}
+
 DEFAULT_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
@@ -321,6 +333,30 @@ class Config:
             if os.environ.get(name):
                 return name
         return None
+
+    def live_api_key(self, vendor: str) -> str | None:
+        """Key for a Live provider, separate from the app's planner key."""
+        app_name = APP_LIVE_KEY_ENVS.get(vendor)
+        if app_name:
+            value = os.environ.get(app_name)
+            if value:
+                from .redact import remember_env
+
+                remember_env(app_name)
+                return value
+        return self.api_key(vendor)
+
+    def stt_api_key(self, vendor: str) -> str | None:
+        """Key for speech-to-text, separate from planner and Live keys."""
+        app_name = APP_STT_KEY_ENVS.get(vendor)
+        if app_name:
+            value = os.environ.get(app_name)
+            if value:
+                from .redact import remember_env
+
+                remember_env(app_name)
+                return value
+        return self.api_key(vendor)
 
     def base_url(self, vendor: str) -> str:
         url = self.base_url_unchecked(vendor)

@@ -188,7 +188,7 @@ class GeminiLiveBackend:
 def create(model: str, config, **kw) -> GeminiLiveBackend:
     return GeminiLiveBackend(
         model or "gemini-live-1",
-        api_key=config.api_key("gemini"),
+        api_key=config.live_api_key("gemini"),
         base_url=config.base_url("gemini") or DEFAULT_BASE_URL,
         **kw,
     )
