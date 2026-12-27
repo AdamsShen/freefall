@@ -240,6 +240,13 @@ pub fn block_for_password_mask_failure() {
     wake(global);
 }
 
+/// `None` means the overlay has not started yet. A running overlay reports
+/// failed when either the fail-closed latch or the mask lock is unhealthy.
+pub fn password_mask_health() -> Option<bool> {
+    let global = GLOBAL.get()?;
+    Some(!global.shared.password_mask_failed.load(Ordering::SeqCst) && global.shared.password_masks.lock().is_ok())
+}
+
 pub fn has_content() -> bool {
     GLOBAL
         .get()
