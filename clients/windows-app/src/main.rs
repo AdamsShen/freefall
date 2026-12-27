@@ -4040,6 +4040,8 @@ mod runtime_tests {
                 cmds: vec![WireCommand {
                     cmd_id: "c1".into(),
                     line: "type \"SENTINEL-controller\"".into(),
+                    image: None,
+                    ax_only: None,
                     seq: None,
                     frame_seq: None,
                     mode: None,
@@ -4048,6 +4050,7 @@ mod runtime_tests {
                     confirmed: None,
                 }],
                 frame_seq: None,
+                turn: None,
             }))
             .unwrap();
         client
@@ -4199,6 +4202,8 @@ mod runtime_tests {
                 cmds: vec![WireCommand {
                     cmd_id: "diagnostic-command".into(),
                     line: format!("type \"{content_sentinel}\""),
+                    image: None,
+                    ax_only: None,
                     seq: None,
                     frame_seq: None,
                     mode: None,
@@ -4207,6 +4212,7 @@ mod runtime_tests {
                     confirmed: None,
                 }],
                 frame_seq: None,
+                turn: None,
             }))
             .unwrap();
         harness

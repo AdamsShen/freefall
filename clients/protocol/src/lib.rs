@@ -397,13 +397,33 @@ pub struct WireCommand {
     /// types into a password field only with it (`secure_field` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<bool>,
+    /// Brain-cropped picture for `copy X Y W H`, never recaptured by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<CommandImage>,
+    /// Fast safety path: refuse native accessibility failure without pixel fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_only: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct CommandImage {
+    pub png: String,
+    /// The size of the picture in pixels, so a client can bound the decode
+    /// before it writes the clipboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct Commands {
     pub cmds: Vec<WireCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_seq: Option<u32>,
+    /// The turn these commands belong to, when the brain names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -556,6 +576,18 @@ mod tests {
         assert_eq!(serde_json::to_string(&Mode::Guide).unwrap(), "\"guide\"");
         assert_eq!(Mode::parse("guide"), Some(Mode::Guide));
         assert!(Mode::Guide.posts_nothing() && Mode::DryRun.posts_nothing() && !Mode::Background.posts_nothing());
+    }
+
+    #[test]
+    fn brain_crop_and_ax_fast_path_are_not_discarded() {
+        let command: WireCommand = serde_json::from_value(serde_json::json!({
+            "cmd_id":"crop", "line":"copy 0 0 8 8", "image":{"png":"cG5n"}, "ax_only":true
+        })).unwrap();
+        assert_eq!(command.image.as_ref().unwrap().png, "cG5n");
+        assert_eq!(command.ax_only, Some(true));
+        let value = serde_json::to_value(command).unwrap();
+        assert_eq!(value["image"]["png"], "cG5n");
+        assert_eq!(value["ax_only"], true);
     }
 
     #[test]

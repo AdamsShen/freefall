@@ -1035,8 +1035,11 @@ mod tests {
                 target: None,
                 element: None,
                 confirmed: None,
+                image: None,
+                ax_only: None,
             }],
             frame_seq: None,
+            turn: None,
         })
     }
 

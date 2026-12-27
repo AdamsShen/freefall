@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use freefall_protocol::brain::*;
-use freefall_protocol::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN};
+use freefall_protocol::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN, Commands, WireCommand};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -193,6 +193,28 @@ fn brain_payloads_round_trip_with_every_field() {
     check::<LiveState>(&s, "LiveState");
     check::<LiveTranscript>(&s, "LiveTranscript");
     check::<LiveActivity>(&s, "LiveActivity");
+}
+
+#[test]
+fn the_brain_to_client_commands_match_the_spec() {
+    // `computer.commands` is the one direction with no client-to-brain
+    // mirror, so it is checked here: the examples decode, every property of
+    // the schema decodes, and what the type writes is in the schema.
+    let s = spec();
+    check::<Commands>(&s, "Commands");
+    for ex in s["$defs"]["WireCommand"]["examples"].as_array().into_iter().flatten() {
+        roundtrip::<WireCommand>("WireCommand", ex);
+    }
+    // The picture the brain cuts for `copy X Y W H` keeps its size, so a
+    // client can bound the decode before it writes the clipboard.
+    let cmd: WireCommand = serde_json::from_value(json!({
+        "cmd_id": "0001", "line": "copy 10 20 50 40",
+        "image": {"png": "cG5n", "width": 50, "height": 40}
+    }))
+    .unwrap();
+    assert_eq!(cmd.image.as_ref().unwrap().png, "cG5n");
+    assert_eq!(cmd.image.as_ref().unwrap().width, Some(50));
+    assert_eq!(cmd.image.as_ref().unwrap().height, Some(40));
 }
 
 #[test]
