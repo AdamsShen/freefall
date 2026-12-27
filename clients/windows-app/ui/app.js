@@ -118,6 +118,8 @@ const buttons = {
   updateDownload: byId("update-download"),
   updateInstall: byId("update-install"),
   updateRollback: byId("update-rollback"),
+  onboardingDemoTask: byId("onboarding-demo-task"),
+  onboardingInstantDemoTask: byId("onboarding-instant-demo-task"),
   capabilityRecheck: byId("capability-recheck"),
   memoryEnabled: byId("memory-enabled"),
   memoryClear: byId("memory-clear"),
@@ -282,6 +284,7 @@ let chatGptStatus = null;
 let chatGptNotice = null;
 let updateState = null;
 let updateNotice = null;
+let demoNotice = null;
 let contentSettingsLoaded = false;
 let contentSettings = { memoryEnabled: true, appNotesEnabled: true };
 let memoryState = {
@@ -2551,6 +2554,46 @@ async function saveUpdateDailyCheck() {
   }
 }
 
+async function runDemoFirstTask() {
+  busy = true;
+  demoNotice = null;
+  render(snapshot);
+  try {
+    await invoke("demo_first_task", { mode: "dry-run" });
+    demoNotice = { tone: "ok", key: "onboarding.practice.demoStarted" };
+  } catch (error) {
+    demoNotice = {
+      tone: "bad",
+      key: "onboarding.practice.demoFailed",
+      values: { error: String(error) },
+    };
+  } finally {
+    finishBusy();
+    render(snapshot);
+    renderContentNotice(byId("onboarding-demo-result"), demoNotice);
+  }
+}
+
+async function runInstantDemoTask() {
+  busy = true;
+  demoNotice = null;
+  render(snapshot);
+  try {
+    await invoke("demo_first_task", { mode: "dry-run", instant: true });
+    demoNotice = { tone: "ok", key: "onboarding.practice.instantDemoStarted" };
+  } catch (error) {
+    demoNotice = {
+      tone: "bad",
+      key: "onboarding.practice.demoFailed",
+      values: { error: String(error) },
+    };
+  } finally {
+    finishBusy();
+    render(snapshot);
+    renderContentNotice(byId("onboarding-demo-result"), demoNotice);
+  }
+}
+
 async function refreshSafetySettings() {
   try {
     const settings = await invoke("safety_settings_get");
@@ -3632,6 +3675,8 @@ buttons.updateDownload?.addEventListener("click", () => runUpdateAction("update_
 buttons.updateInstall?.addEventListener("click", () => runUpdateAction("update_install"));
 buttons.updateRollback?.addEventListener("click", () => runUpdateAction("update_rollback"));
 buttons.updateDailyCheck?.addEventListener("change", saveUpdateDailyCheck);
+buttons.onboardingDemoTask?.addEventListener("click", runDemoFirstTask);
+buttons.onboardingInstantDemoTask?.addEventListener("click", runInstantDemoTask);
 buttons.memoryEnabled.addEventListener("change", saveContentSettings);
 buttons.appNotesEnabled.addEventListener("change", saveContentSettings);
 buttons.memoryClear.addEventListener("click", clearMemory);

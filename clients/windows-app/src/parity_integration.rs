@@ -80,6 +80,34 @@ pub(crate) async fn ollama_cancel(app: AppHandle) -> Result<ollama_lifecycle::Li
 }
 
 #[tauri::command]
+pub(crate) async fn demo_first_task(app: AppHandle, mode: String, instant: Option<bool>) -> Result<AppSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let task = if instant.unwrap_or(false) {
+            demo_first_task::prepare_instant_first_task(&mode)?
+        } else {
+            demo_first_task::prepare_first_task(&mode, "scroll down", false, false)?
+        };
+        let before = state.controller.snapshot()?;
+        if before.current_task.as_ref().is_some_and(|task| matches!(task.state.as_str(), "active" | "queued")) {
+            return Err("Finish or stop the current task before starting the Demo.".into());
+        }
+        stop_live_if_running(&state)?;
+        state.model_settings.select(&task.provider, &task.model)?;
+        restart_brain_for_runtime_settings(&state)?;
+        let disclosure = refresh_data_disclosure(&state, false)?;
+        if !disclosure.consented || !disclosure.screen_shared {
+            return Err("Confirm the offline Demo recipients on Home, then start the Demo again.".into());
+        }
+        connect_requested(&state, ConnectionSettings {
+            url: DEFAULT_BRAIN_URL.into(), mode: task.mode.as_str().into(), private: None,
+        }, None)?;
+        state.session.submit(task.text)?;
+        state.controller.snapshot()
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub(crate) fn update_status(state: State<'_, AppState>) -> update_manager::UpdateState {
     state.updates.state()
 }

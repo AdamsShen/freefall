@@ -2860,6 +2860,7 @@ fn main() {
             parity_integration::ollama_start,
             parity_integration::ollama_pull,
             parity_integration::ollama_cancel,
+            parity_integration::demo_first_task,
             parity_integration::update_status,
             parity_integration::update_daily,
             parity_integration::update_check,

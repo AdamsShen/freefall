@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 const MAX_TASK_TEXT: usize = 4000;
 const DEMO_PROVIDER: &str = "demo";
 const DEMO_MODEL: &str = "demo";
+/// The instant first task, like the Mac client's `instantDemoText`: the brain
+/// matches it before any model call, so it works with no key and no network.
+pub const INSTANT_DEMO_TEXT: &str = "scroll down";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +71,11 @@ pub fn demo_gates(provider: &str, mode: &str, live: bool) -> (bool, bool) {
     let is_demo = matches!(provider, "demo" | "fake" | "fake_demo");
     let allowed_mode = matches!(mode, "dry-run" | "guide");
     (!is_demo || !live, !is_demo || (allowed_mode && !live))
+}
+
+/// The instant Demo first task: one scripted command, no model, no network.
+pub fn prepare_instant_first_task(mode: &str) -> Result<DemoFirstTask, String> {
+    prepare_first_task(mode, INSTANT_DEMO_TEXT, false, false)
 }
 
 #[cfg(test)]
