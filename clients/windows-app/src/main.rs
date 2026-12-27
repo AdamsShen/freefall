@@ -42,10 +42,12 @@ mod audio_win;
 mod brain_service;
 mod brain_settings;
 mod capability_readiness;
+mod chatgpt_plan;
 mod compact_orb;
 mod consent_store;
 mod content_settings;
 mod credentials;
+mod demo_first_task;
 mod diagnostic_report;
 mod emergency_stop;
 mod history;
@@ -61,10 +63,12 @@ mod model_readiness;
 #[cfg(windows)]
 mod model_service;
 mod model_settings;
+mod ollama_lifecycle;
 mod onboarding;
 #[cfg(windows)]
 mod overlay_native;
 mod permissions_store;
+mod pointer_tolerance;
 mod privacy_policy;
 mod provider_health;
 mod rich_overlay;
@@ -79,6 +83,7 @@ mod stt_settings;
 #[cfg(test)]
 mod testing;
 mod tray_presence;
+mod update_manager;
 mod webview2;
 
 const HOTKEY: &str = "ctrl+shift+space";
@@ -4955,8 +4960,56 @@ mod runtime_tests {
         assert!(!harness.client.snapshot().unwrap().orb_voice_down);
 
         harness.client.session_status(true, None).unwrap();
+        assert!(
+            harness.client.snapshot().unwrap().permissions.microphone,
+            "initial consent enables persistent microphone access"
+        );
+        harness
+            .client
+            .set_permissions(
+                permissions_store::PermissionSettings {
+                    configured: true,
+                    screen_share: true,
+                    microphone: false,
+                    drive: false,
+                    live: false,
+                },
+                true,
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        let blocked = harness.client.set_orb_voice(true);
+        assert!(
+            blocked.is_err(),
+            "PTT must be blocked until the microphone permission is enabled"
+        );
+        let snapshot = harness.client.snapshot().unwrap();
+        assert!(!snapshot.permissions.microphone);
+        assert!(!snapshot.orb_voice_down);
+        assert!(
+            harness.client.voice_start().is_err(),
+            "PTT audio must not open while microphone permission is disabled"
+        );
+        harness
+            .client
+            .set_permissions(
+                permissions_store::PermissionSettings {
+                    configured: true,
+                    screen_share: true,
+                    microphone: true,
+                    drive: false,
+                    live: false,
+                },
+                true,
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+        harness.client.session_status(true, None).unwrap();
         harness.client.set_orb_voice(true).unwrap();
         let requested = harness.client.snapshot().unwrap();
+        assert!(requested.permissions.microphone);
         assert!(requested.orb_voice_down);
         assert!(!requested.hotkey_down);
 
