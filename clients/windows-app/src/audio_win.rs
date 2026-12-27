@@ -3,6 +3,7 @@
 
 pub mod microphone;
 
+use std::mem::size_of;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -13,16 +14,18 @@ use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient,
-    IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMOPTIONS_NONE, AUDIO_EFFECT,
+    AUDIO_EFFECT_STATE, AUDIO_EFFECT_STATE_ON, AudioCategory_Communications, AudioClientProperties,
+    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAcousticEchoCancellationControl, IAudioCaptureClient, IAudioClient,
+    IAudioClient2, IAudioEffectsManager, IAudioRenderClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects};
-use windows::core::{GUID, HSTRING};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
 use crate::audio::{AudioDiagnostic, DuplexAudio};
 use crate::live::{BoundedFifo, CHUNK_20MS_BYTES, Encoding, Pcm16Converter, SourceFormat, TARGET_RATE};
@@ -35,6 +38,12 @@ const WAIT_MS: u32 = 10;
 const MAX_RENDER_PACKETS: usize = 64;
 const MAX_INPUT_CHUNKS: usize = 32;
 const MAX_NOTICES: usize = 32;
+const AUDIO_EFFECT_TYPE_ACOUSTIC_ECHO_CANCELLATION: GUID = GUID::from_values(
+    0x6f64adbe,
+    0x8211,
+    0x11e2,
+    [0x8c, 0x70, 0x2c, 0x27, 0xd7, 0xf0, 0x01, 0xfa],
+);
 
 #[derive(Debug, Clone)]
 pub struct AudioNotice {
@@ -619,7 +628,38 @@ struct Opened {
 fn open_pair(preference: Option<&str>) -> Result<(Opened, ResolvedMicrophone, Opened), String> {
     let (capture, microphone) = open_capture(preference)?;
     let render = open_render()?;
+    configure_echo_cancellation(&capture.client, &render.device_id);
     Ok((capture, microphone, render))
+}
+
+fn configure_echo_cancellation(client: &IAudioClient, render_endpoint_id: &str) {
+    let Ok(control) = (unsafe { client.GetService::<IAcousticEchoCancellationControl>() }) else {
+        return;
+    };
+    let endpoint: Vec<u16> = render_endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = unsafe { control.SetEchoCancellationRenderEndpoint(PCWSTR::from_raw(endpoint.as_ptr())) };
+}
+
+fn echo_cancellation_state(client: &IAudioClient) -> Option<AUDIO_EFFECT_STATE> {
+    let manager = unsafe { client.GetService::<IAudioEffectsManager>() }.ok()?;
+    let mut effects: *mut AUDIO_EFFECT = ptr::null_mut();
+    let mut count = 0u32;
+    if unsafe { manager.GetAudioEffects(&mut effects, &mut count) }.is_err() {
+        return None;
+    }
+    let state = if effects.is_null() || count == 0 {
+        None
+    } else {
+        let items = unsafe { std::slice::from_raw_parts(effects, count as usize) };
+        items
+            .iter()
+            .find(|effect| effect.id == AUDIO_EFFECT_TYPE_ACOUSTIC_ECHO_CANCELLATION)
+            .map(|effect| effect.state)
+    };
+    if !effects.is_null() {
+        unsafe { CoTaskMemFree(Some(effects.cast())) };
+    }
+    state
 }
 
 fn open_capture(preference: Option<&str>) -> Result<(Opened, ResolvedMicrophone), String> {
@@ -629,13 +669,13 @@ fn open_capture(preference: Option<&str>) -> Result<(Opened, ResolvedMicrophone)
     if let Some(id) = resolved.target_id.clone() {
         let opened = unsafe { enumerator.GetDevice(&HSTRING::from(id.as_str())) }
             .map_err(|error| error.to_string())
-            .and_then(|device| open_endpoint_device(&device));
+            .and_then(|device| open_endpoint_device(&device, true));
         if let Ok(opened) = opened {
             return Ok((opened, resolved));
         }
         // The endpoint vanished between enumeration and open: use the default.
-        let fallback = default_device_for(&enumerator, eCapture)?;
-        let opened = open_endpoint_device(&fallback)?;
+        let fallback = default_device_for(&enumerator, eCapture, eCommunications)?;
+        let opened = open_endpoint_device(&fallback, true)?;
         let status = MicrophoneSelectionStatus::FallbackToDefault { requested_id: id };
         return Ok((
             opened,
@@ -645,23 +685,36 @@ fn open_capture(preference: Option<&str>) -> Result<(Opened, ResolvedMicrophone)
             },
         ));
     }
-    let device = default_device_for(&enumerator, eCapture)?;
-    let opened = open_endpoint_device(&device)?;
+    let device = default_device_for(&enumerator, eCapture, eCommunications)?;
+    let opened = open_endpoint_device(&device, true)?;
     Ok((opened, resolved))
 }
 
 fn open_render() -> Result<Opened, String> {
     let enumerator = device_enumerator()?;
-    let device = default_device_for(&enumerator, eRender)?;
-    open_endpoint_device(&device)
+    let device = default_device_for(&enumerator, eRender, eConsole)?;
+    open_endpoint_device(&device, false)
 }
 
-fn open_endpoint_device(device: &IMMDevice) -> Result<Opened, String> {
+fn open_endpoint_device(device: &IMMDevice, communications: bool) -> Result<Opened, String> {
     // Every call is assigned to an interface owned by this thread. No COM
     // interface crosses the thread boundary.
     let device_id = device_id(device);
     let client: IAudioClient =
         unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|error| format!("audio activate failed: {error}"))?;
+    if communications {
+        let client2: IAudioClient2 = client
+            .cast()
+            .map_err(|error| format!("communications audio client unavailable: {error}"))?;
+        let properties = AudioClientProperties {
+            cbSize: size_of::<AudioClientProperties>() as u32,
+            bIsOffload: false.into(),
+            eCategory: AudioCategory_Communications,
+            Options: AUDCLNT_STREAMOPTIONS_NONE,
+        };
+        unsafe { client2.SetClientProperties(&properties) }
+            .map_err(|error| format!("communications audio category failed: {error}"))?;
+    }
     let format_ptr = unsafe { client.GetMixFormat() }.map_err(|error| error.to_string())?;
     let format = match parse_format(format_ptr) {
         Ok(format) => format,
@@ -750,8 +803,8 @@ fn device_enumerator() -> Result<IMMDeviceEnumerator, String> {
         .map_err(|error| format!("audio enumerator failed: {error}"))
 }
 
-fn default_device_for(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<IMMDevice, String> {
-    unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+fn default_device_for(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Result<IMMDevice, String> {
+    unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }
         .map_err(|error| format!("no default audio endpoint: {error}"))
 }
 
@@ -761,14 +814,14 @@ fn capture_target(preference: Option<&str>) -> Result<(String, ResolvedMicrophon
     let resolved = microphone::resolve(preference, &devices);
     let desired_capture = match &resolved.target_id {
         Some(id) => id.clone(),
-        None => device_id(&default_device_for(&enumerator, eCapture)?),
+        None => device_id(&default_device_for(&enumerator, eCapture, eCommunications)?),
     };
-    let default_render = device_id(&default_device_for(&enumerator, eRender)?);
+    let default_render = device_id(&default_device_for(&enumerator, eRender, eConsole)?);
     Ok((desired_capture, resolved, default_render))
 }
 
 fn active_input_devices(enumerator: &IMMDeviceEnumerator) -> Result<Vec<AudioInputDevice>, String> {
-    let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+    let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }
         .ok()
         .map(|device| device_id(&device));
     let collection: IMMDeviceCollection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }
@@ -1064,6 +1117,20 @@ mod tests {
 
         eprintln!(
             "real WASAPI gate passed: input_chunks={input_chunks}; input_bytes={input_bytes}; diagnostics={diagnostics:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a real shared-mode communications capture endpoint"]
+    fn real_communications_capture_has_echo_cancellation_active() {
+        let _com = ComApartment::initialize().expect("COM initialization failed");
+        let (capture, _) = open_capture(None).expect("communications capture endpoint did not open");
+        let state = echo_cancellation_state(&capture.client);
+        eprintln!("communications capture echo cancellation state: {state:?}");
+        assert_eq!(
+            state,
+            Some(AUDIO_EFFECT_STATE_ON),
+            "Windows did not activate acoustic echo cancellation for the communications capture stream"
         );
     }
 }
