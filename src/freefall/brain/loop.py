@@ -146,6 +146,14 @@ DRIVE_OPENED_FOLDER = (
     "{line} ran and opened the folder. Do not open it again: the folder is already there. "
     "Carry on with the task, or write done if opening it was the task."
 )
+# Told after an `open` line in Dry-run mode. Dry-run executes nothing, so the
+# screenshot never changes and the model has no way to see that the plan was
+# already made: it opened the same app turn after turn ("open 微信" four times,
+# Windows acceptance 2026-12-27).
+DRY_RUN_OPENED = (
+    "{line} was planned and recorded. Nothing ran on the screen, so the screenshot will not change. "
+    "Do not plan it again: carry on with the next steps of the task, or write done if that was the whole task."
+)
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -1851,22 +1859,36 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
-            if self.cfg.background and res.opened_kind == "app":
+            # What the client reported it opened. A client that does not say
+            # (`observed.open` is missing) still ran the `open`, so the brain
+            # must not fall silent: a silent success made the model repeat the
+            # same line until the turn limit (Windows acceptance 2026-12-27).
+            # In Background mode the client that reports no kind names no app,
+            # so the "the app stays behind" note would be wrong there: keep
+            # the older, quieter behaviour for it.
+            kind = res.opened_kind
+            if kind is None and not self.cfg.background:
+                kind = "url" if is_link else "app"
+            if self.cfg.dry_run:
+                # Dry-run runs nothing, so the plan is all there is. Say so, or
+                # the model plans the same open again and again.
+                self.feedback.append(DRY_RUN_OPENED.format(line=cmd.as_written))
+            elif self.cfg.background and kind == "app":
                 # Background never brings an app forward, so the next
                 # screenshot still shows the old app in front. Without this a
                 # model opened the app again and again ("switch to safari"
                 # repeated for 23 s, public benchmark).
                 self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
-            elif self._drive_mode() and res.opened_kind == "app" and self._opened:
+            elif self._drive_mode() and kind == "app" and self._opened:
                 # Drive brings the app forward, so the next screenshot shows it.
                 # The model still has no reason to believe the open did what it
                 # asked, and repeated the same line until the turn limit
                 # (Windows acceptance 2026-12-27). Say that it ran, and that
                 # opening it again is not what is needed.
                 self.feedback.append(DRIVE_OPENED.format(line=cmd.as_written, app=self._opened))
-            elif self._drive_mode() and res.opened_kind == "url":
+            elif self._drive_mode() and kind == "url":
                 self.feedback.append(DRIVE_OPENED_LINK.format(line=cmd.as_written))
-            elif self._drive_mode() and res.opened_kind == "folder":
+            elif self._drive_mode() and kind == "folder":
                 self.feedback.append(DRIVE_OPENED_FOLDER.format(line=cmd.as_written))
         if res.error:
             timing.extra["error"] = res.error
