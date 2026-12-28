@@ -18,6 +18,10 @@
 //! The Windows app consumes `Show` lines through its native overlay. Headless
 //! clients only advertise capabilities supported by their actual frontend.
 
+use serde_json::{Map, Value, json};
+
+use freefall_protocol::{InkDraw, InkShape};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Left,
@@ -153,6 +157,107 @@ pub fn is_show_verb(verb: &str) -> bool {
             | "clear"
             | "ink"
     ) || verb.starts_with("el_")
+}
+
+/// The drawing a `Show` line asks for, as the overlay's own draw action.
+///
+/// The brain sends the model's line as it was written (`step 2 400 300
+/// "the button"`), so the client reads the shape out of the line itself.
+/// Turning it into a draw action here is what lets the numbered step
+/// badges reach the teaching lesson: the overlay's step shape carries the
+/// number, and the lesson is built from those steps.
+///
+/// None when the line names a shape the overlay cannot draw: the caller
+/// then leaves it alone.
+pub fn show_draw(line: &str) -> Option<InkDraw> {
+    let mut words = line.split_whitespace();
+    let verb = words.next().unwrap_or_default().to_ascii_lowercase();
+    let rest: Vec<&str> = words.collect();
+    // The number and the coordinates, in the order the model wrote them.
+    let numbers: Vec<i64> = rest
+        .iter()
+        .take_while(|part| !part.starts_with('"'))
+        .filter_map(|part| int(Some(part)).ok())
+        .collect();
+    // The quoted label, if there is one. It may hold spaces, so it is
+    // taken from the line itself and not from the split words.
+    let label = quoted_text(line);
+    let shape = match verb.as_str() {
+        "clear" => InkShape::Clear,
+        "point" | "point_at" if numbers.len() >= 2 => InkShape::Circle,
+        "circle" if numbers.len() >= 3 => InkShape::Circle,
+        "ellipse" | "oval" if numbers.len() >= 4 => InkShape::Ellipse,
+        "rect" | "box" | "rectangle" if numbers.len() >= 4 => InkShape::Box,
+        "highlight" if numbers.len() >= 4 => InkShape::Highlight,
+        "arrow" | "line" if numbers.len() >= 4 => InkShape::Arrow,
+        "step" if numbers.len() >= 3 => InkShape::Step,
+        "label" if numbers.len() >= 2 => InkShape::Label,
+        "card" if numbers.len() >= 2 => InkShape::Card,
+        "answer" => InkShape::Answer,
+        _ => return None,
+    };
+    let mut params = Map::new();
+    let mut put = |key: &str, value: Value| {
+        params.insert(key.to_string(), value);
+    };
+    match shape {
+        InkShape::Circle if verb == "point" || verb == "point_at" => {
+            put("x", json!(numbers[0]));
+            put("y", json!(numbers[1]));
+            put("r", json!(14));
+        }
+        InkShape::Circle => {
+            put("x", json!(numbers[0]));
+            put("y", json!(numbers[1]));
+            put("r", json!(numbers[2]));
+        }
+        InkShape::Ellipse | InkShape::Box | InkShape::Highlight => {
+            put("x", json!(numbers[0]));
+            put("y", json!(numbers[1]));
+            put("w", json!(numbers[2]));
+            put("h", json!(numbers[3]));
+        }
+        InkShape::Arrow => {
+            put("x1", json!(numbers[0]));
+            put("y1", json!(numbers[1]));
+            put("x2", json!(numbers[2]));
+            put("y2", json!(numbers[3]));
+        }
+        InkShape::Step => {
+            // `step K X Y "label"`: the number comes first, then the point.
+            put("number", json!(numbers[0]));
+            put("x", json!(numbers[1]));
+            put("y", json!(numbers[2]));
+        }
+        InkShape::Label => {
+            put("x", json!(numbers[0]));
+            put("y", json!(numbers[1]));
+            put("text", json!(label.unwrap_or_default()));
+        }
+        InkShape::Card => {
+            put("x", json!(numbers[0]));
+            put("y", json!(numbers[1]));
+            put("text", json!(label.unwrap_or_default()));
+        }
+        InkShape::Answer => {
+            put("text", json!(label.unwrap_or_default()));
+        }
+        _ => {}
+    }
+    Some(InkDraw {
+        shape,
+        params,
+        color: None,
+        ttl_ms: None,
+    })
+}
+
+/// The first quoted text of a line, without the quotes.
+fn quoted_text(line: &str) -> Option<String> {
+    let start = line.find('"')?;
+    let rest = &line[start + 1..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 /// Arguments, separated by spaces or commas.
@@ -413,6 +518,38 @@ fn element(verb: &str, right: bool, rest: &str) -> Result<Line, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The numbered step badge carries the lesson's number: the app builds
+    /// the teaching lesson from these, so the number has to survive.
+    #[test]
+    fn a_step_line_becomes_a_numbered_draw_action() {
+        let draw = show_draw(r#"step 2 400 300 "the button""#).expect("a step is a drawing");
+        assert_eq!(draw.shape, InkShape::Step);
+        assert_eq!(draw.params["number"], serde_json::json!(2));
+        assert_eq!(draw.params["x"], serde_json::json!(400));
+        assert_eq!(draw.params["y"], serde_json::json!(300));
+    }
+
+    #[test]
+    fn the_other_shapes_become_draw_actions_too() {
+        let circle = show_draw("circle 40 18 12").expect("a circle is a drawing");
+        assert_eq!(circle.shape, InkShape::Circle);
+        assert_eq!(circle.params["r"], serde_json::json!(12));
+        let box_ = show_draw("box 10 20 30 40").expect("a box is a drawing");
+        assert_eq!(box_.shape, InkShape::Box);
+        assert_eq!(box_.params["w"], serde_json::json!(30));
+        let answer = show_draw(r#"answer "first the field""#).expect("an answer is a drawing");
+        assert_eq!(answer.shape, InkShape::Answer);
+        assert_eq!(answer.params["text"], serde_json::json!("first the field"));
+    }
+
+    /// A line the overlay cannot draw is left to the older show path.
+    #[test]
+    fn a_line_that_is_not_a_drawing_stays_out() {
+        assert!(show_draw("step 2").is_none());
+        assert!(show_draw("stroke 1 2 3 4").is_none());
+        assert!(show_draw("pen 10 20 1 1").is_none());
+    }
 
     #[test]
     fn copy_regions_are_acting_lines_with_bounded_dimensions() {

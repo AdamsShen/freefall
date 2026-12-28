@@ -471,6 +471,9 @@ impl<T: Transport> Host<T> {
             events.push(HostEvent::Log(line.clone()));
         }
         self.seen_log = self.client.log.len();
+        for draw in self.client.draws.drain(..) {
+            events.push(HostEvent::Ink(draw));
+        }
         for line in self.client.shows.drain(..) {
             events.push(HostEvent::Show(line));
         }

@@ -230,6 +230,10 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Draw and point lines the overlay has not taken yet.
     pub shows: Vec<String>,
+    /// The drawings a show line asked for, as the overlay's own draw
+    /// actions. The numbered step badges travel this way, so the app can
+    /// build the teaching lesson from them.
+    pub draws: Vec<freefall_protocol::InkDraw>,
     /// Bounded, ordered agent speech, PCM16 24 kHz mono, not yet played.
     pub playback: PlaybackGate,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -285,6 +289,7 @@ impl<T: Transport> Client<T> {
             last_ran_cmd: None,
             next_state_check: Instant::now(),
             shows: Vec::new(),
+            draws: Vec::new(),
             playback: PlaybackGate::default(),
         }
     }
@@ -862,7 +867,13 @@ impl<T: Transport> Client<T> {
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if let lines::Line::Show { line } = &line {
-            self.shows.push(line.clone());
+            // A drawing the overlay can show becomes a draw action, so the
+            // numbered step badges reach the teaching lesson.
+            if let Some(draw) = lines::show_draw(line) {
+                self.draws.push(draw);
+            } else {
+                self.shows.push(line.clone());
+            }
             return Ok(json!({ "via": "overlay" }));
         }
         if !line.posts_input() {
