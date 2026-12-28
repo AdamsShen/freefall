@@ -6,10 +6,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Opened};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Opened, SystemState};
 use crate::plan::{Held, PlannedEvent};
-use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::privacy::{AxNode, CapturePlan, FrontmostApp, ProcessProbe, TargetBinding, WindowInfo};
+use crate::protocol::{AxElement, AxFocus, DisplayInfo, Mode};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
 pub const FIXTURE_JPEG: &[u8] = include_bytes!("../fixtures/frame.jpg");
@@ -221,6 +221,28 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
+/// What the fake client reports about the machine: the app in front and the
+/// pointer, both set by the test.
+#[derive(Default)]
+pub struct FakeSystemState {
+    pub frontmost: Rc<RefCell<Option<FrontmostApp>>>,
+    pub pointer: Rc<RefCell<Option<(f64, f64)>>>,
+    /// The element with keyboard focus, as the client reports it.
+    pub focus: Rc<RefCell<Option<AxFocus>>>,
+}
+
+impl SystemState for FakeSystemState {
+    fn frontmost(&mut self) -> Option<FrontmostApp> {
+        self.frontmost.borrow().clone()
+    }
+    fn pointer(&mut self) -> Option<(f64, f64)> {
+        *self.pointer.borrow()
+    }
+    fn focus(&mut self) -> Option<AxFocus> {
+        self.focus.borrow().clone()
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub ax_act_fail: Rc<RefCell<Option<String>>>,
@@ -240,6 +262,12 @@ pub struct FakeHandles {
     pub plans: Rc<RefCell<Vec<CapturePlan>>>,
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
+    /// The app the fake client reports in front (`client.state`).
+    pub frontmost: Rc<RefCell<Option<FrontmostApp>>>,
+    /// The pointer the fake client reports.
+    pub pointer: Rc<RefCell<Option<(f64, f64)>>>,
+    /// The focused element the fake client reports (`client.state` `ax_focus`).
+    pub focus: Rc<RefCell<Option<AxFocus>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -258,6 +286,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     }
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
+    let state = FakeSystemState::default();
     let handles = FakeHandles {
         ax_act_fail: ax.act_fail.clone(),
         pictures: input.pictures.clone(),
@@ -276,6 +305,9 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         plans: capture.plans.clone(),
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
+        frontmost: state.frontmost.clone(),
+        pointer: state.pointer.clone(),
+        focus: state.focus.clone(),
     };
     (
         Backends {
@@ -283,6 +315,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             ax: Box::new(ax),
             input: Box::new(input),
             probe: Box::new(probe),
+            state: Some(Box::new(state)),
         },
         handles,
     )

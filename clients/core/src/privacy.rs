@@ -543,12 +543,34 @@ pub fn types_into_secure(roots: &[AxNode], binding: TargetBinding, clicked: Opti
     roots.iter().any(|r| walk(r, binding, clicked))
 }
 
-/// `client.state.frontmost_app`: the target's name when it is frontmost, else
-/// None. Another app's name never leaves the client.
-pub fn frontmost_for_wire(frontmost: Option<TargetBinding>, scope: &CaptureScope) -> Option<String> {
+/// The app in front, as the client sees it: its process instance and the name
+/// the brain may be told about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmostApp {
+    /// The process in front, pinned by its start time so a reused pid cannot
+    /// pass for it.
+    pub binding: TargetBinding,
+    /// The name of that app (Windows: the executable's file name, like
+    /// `Weixin`; macOS: the localized name).
+    pub name: String,
+}
+
+/// `client.state.frontmost_app`: the name of the app in front, when the
+/// session may say it.
+///
+/// In Private mode the session is bound to one app: only that app's own name
+/// may leave the client, and only while it is the one in front. Another app's
+/// name never leaves the client.
+///
+/// On the whole screen (FullScreen) the app in front is what the user is
+/// working in, so the brain is told its name, as the Mac client does.
+pub fn frontmost_for_wire(frontmost: Option<&FrontmostApp>, scope: &CaptureScope) -> Option<String> {
     match scope {
-        CaptureScope::Private { binding, name, .. } if frontmost == Some(*binding) => Some(name.clone()),
-        _ => None,
+        CaptureScope::Private { binding, name, .. } => {
+            // The bound target's own name, and only while it is in front.
+            (frontmost?.binding == *binding).then(|| name.clone())
+        }
+        CaptureScope::FullScreen { .. } => frontmost.map(|app| app.name.clone()),
     }
 }
 
@@ -819,12 +841,21 @@ mod tests {
 
     #[test]
     fn other_apps_names_never_reach_the_wire() {
-        assert_eq!(frontmost_for_wire(Some(APP), &private()), Some("FixtureApp".into()));
-        assert_eq!(frontmost_for_wire(Some(OTHER), &private()), None);
+        let app = |binding: TargetBinding, name: &str| FrontmostApp { binding, name: name.into() };
+        // Private mode: the target's own name, only while it is in front.
         assert_eq!(
-            frontmost_for_wire(Some(OTHER), &CaptureScope::FullScreen { display: 1 }),
-            None
+            frontmost_for_wire(Some(&app(APP, "FixtureApp")), &private()),
+            Some("FixtureApp".into())
         );
+        assert_eq!(frontmost_for_wire(Some(&app(OTHER, "OtherApp")), &private()), None);
+        // The whole screen: the app in front is what the user works in.
+        assert_eq!(
+            frontmost_for_wire(Some(&app(OTHER, "OtherApp")), &CaptureScope::FullScreen { display: 1 }),
+            Some("OtherApp".into())
+        );
+        // Nothing in front: the brain is told nothing.
+        assert_eq!(frontmost_for_wire(None, &private()), None);
+        assert_eq!(frontmost_for_wire(None, &CaptureScope::FullScreen { display: 1 }), None);
     }
 
     #[test]

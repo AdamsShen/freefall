@@ -232,6 +232,33 @@ def test_return_after_clicking_a_text_field_runs(monkeypatch):
     assert asked == [] and "press return" in ran
 
 
+def test_a_spaced_type_into_a_windows_field_runs(monkeypatch):
+    # The Windows client reports the focused element with UI Automation
+    # roles ("field", "button"). Without that report a type with a space in
+    # it lands on something nobody can name, so the gate asks every time.
+    ran, asked, _ = run(
+        monkeypatch,
+        [],
+        'type "hello drive"\ndone "ok"\n',
+        focus=dict(role="field", title="Name"),
+        platform="windows",
+    )
+    assert asked == [] and 'type "hello drive"' in ran
+
+
+def test_a_spaced_type_without_a_focus_report_still_asks(monkeypatch):
+    # Without the report the focus is unknown, and the gate still asks:
+    # the client must report the focus for the gate to trust it.
+    ran, asked, _ = run(
+        monkeypatch,
+        [],
+        'type "hello drive"\ndone "ok"\n',
+        platform="windows",
+    )
+    assert asked == ['type "hello drive" (the focused element is unknown)']
+    assert 'type "hello drive"' not in ran
+
+
 # ----------------------------------------------- refused release, hold with no point
 def test_hold_mouse_with_no_known_point_is_refused(monkeypatch):
     ran, asked, _ = run(monkeypatch, [REPORT, DELETE], 'hold mouse\nmove 70 74\nrelease mouse\ndone "x"\n')

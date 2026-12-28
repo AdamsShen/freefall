@@ -1774,6 +1774,15 @@ class Session:
                 )
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
+            case "client_state":
+                # The client's last report (`client.state`), as the brain
+                # sees it: the frontmost app, the keys it holds, the pointer.
+                # Read-only: it tells a caller what the client said, and
+                # never changes the session.
+                return dict(
+                    state=dict(self.state),
+                    age_s=round(time.monotonic() - self.state_t, 3) if self.state_t else None,
+                )
             case "task_status":
                 t = self.tasks.get(args["id"])
                 if t is None:

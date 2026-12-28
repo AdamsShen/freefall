@@ -199,6 +199,30 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
 }
 
 impl Accessibility for WinAx {
+    /// Whether the keyboard focus sits in a password field of the app in
+    /// front. Drive mode has no bound target, so it asks the system about
+    /// the focused element (the Mac client does the same with
+    /// `focusIsSecure`). None means the system cannot answer, and the
+    /// caller counts that as a password field.
+    fn focused_secure(&mut self) -> Option<bool> {
+        // SAFETY: GetFocusedElement on this thread's UIA client.
+        let element = unsafe { self.uia.GetFocusedElement() }.ok()?;
+        // SAFETY: property reads on the focused element.
+        let secure = unsafe {
+            let control_type = element.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            // The focus is in a text field only when the focused element is
+            // one: a button or a pane cannot take typed characters, so it
+            // is never a password field.
+            if control_type != uia::control::EDIT && control_type != uia::control::COMBO_BOX {
+                return Some(false);
+            }
+            // IsPassword is not supported by every element: an error means
+            // "not a password field", not "unknown".
+            element.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false)
+        };
+        Some(secure)
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();

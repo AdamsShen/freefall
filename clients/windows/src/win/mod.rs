@@ -11,6 +11,7 @@ pub mod monitor;
 pub mod open;
 pub mod overlay;
 pub mod probe;
+pub mod state;
 pub mod voice;
 
 use freefall_client_core::backend::Backends;
@@ -56,5 +57,7 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),
+        state: Some(Box::new(state::WinState::new()?)),
     })
 }
+

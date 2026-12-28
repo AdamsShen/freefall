@@ -7,7 +7,7 @@ use freefall_client_core::backend::{AxAction, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{self, AxNode, CaptureScope, TargetBinding};
+use freefall_client_core::privacy::{self, AxNode, CaptureScope, FrontmostApp, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
@@ -110,9 +110,28 @@ impl Brain {
         }
     }
     fn expect(&mut self, kind: &str) -> Value {
-        let (k, d) = self.next();
+        // A `client.state` report may come first: the client tells the brain
+        // what the machine looks like before it reports what a command did.
+        // A real brain handles the two independently, so this one skips the
+        // report and waits for the event the test asked about.
+        let (k, d) = loop {
+            let (k, d) = self.next();
+            if k == "client.state" {
+                continue;
+            }
+            break (k, d);
+        };
         assert_eq!(k, kind, "{d}");
         d
+    }
+    /// The next `client.state` report, waiting for it.
+    fn expect_state(&mut self) -> Value {
+        loop {
+            let (k, d) = self.next();
+            if k == "client.state" {
+                return d;
+            }
+        }
     }
     fn idle(&mut self) -> bool {
         self.0.recv(Duration::from_millis(20)).unwrap().is_none()
@@ -1049,10 +1068,101 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
 fn client_state_never_names_another_app() {
     let (mut c, mut brain, _) = session(Mode::DryRun, true);
     let other = TargetBinding { pid: 7, start_time: 7 };
-    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(other)).unwrap();
-    assert_eq!(brain.expect("client.state")["frontmost_app"], Value::Null);
-    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
-    assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
+    let app = |binding: TargetBinding, name: &str| FrontmostApp {
+        binding,
+        name: name.into(),
+    };
+    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(&app(other, "OtherApp")), None)
+        .unwrap();
+    assert_eq!(brain.expect_state()["frontmost_app"], Value::Null);
+    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(&app(APP, "FixtureApp")), None)
+        .unwrap();
+    assert_eq!(brain.expect_state()["frontmost_app"], json!("FixtureApp"));
+}
+
+#[test]
+fn client_state_names_the_app_in_front_on_the_whole_screen() {
+    // On the whole screen the app in front is what the user works in, so the
+    // brain is told its name (as the Mac client does). Nothing in front is
+    // still nothing.
+    let (mut c, mut brain, _) = session(Mode::Drive, false);
+    let other = TargetBinding { pid: 7, start_time: 7 };
+    let app = FrontmostApp {
+        binding: other,
+        name: "OtherApp".into(),
+    };
+    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(&app), None).unwrap();
+    assert_eq!(brain.expect_state()["frontmost_app"], json!("OtherApp"));
+    c.send_state(vec![], Point { x: 1.0, y: 2.0 }, None, None).unwrap();
+    assert_eq!(brain.expect_state()["frontmost_app"], Value::Null);
+}
+
+#[test]
+fn client_state_reports_the_focused_element() {
+    // The brain's safety gate needs to know what Space or Return would
+    // press: without it a line that types a space lands on something
+    // nobody can name, and the gate asks every time.
+    let (mut c, mut brain, handles) = session(Mode::Drive, false);
+    *handles.focus.borrow_mut() = Some(AxFocus {
+        role: "field".into(),
+        title: "Search".into(),
+        context: None,
+        after_cmd: None,
+    });
+    c.publish_state(true).unwrap();
+    let state = brain.expect_state();
+    assert_eq!(state["ax_focus"]["role"], json!("field"));
+    assert_eq!(state["ax_focus"]["title"], json!("Search"));
+}
+
+#[test]
+fn client_state_names_the_focused_element_of_another_app_only_in_full_screen() {
+    // In Private mode the session is bound to one app: another app's
+    // element name never leaves the client.
+    let (mut c, mut brain, handles) = session(Mode::Drive, true);
+    *handles.focus.borrow_mut() = Some(AxFocus {
+        role: "field".into(),
+        title: "Secret".into(),
+        context: None,
+        after_cmd: None,
+    });
+    // Another app is in front: the focus is not the target's, so it stays.
+    *handles.frontmost.borrow_mut() = Some(FrontmostApp {
+        binding: TargetBinding { pid: 7, start_time: 7 },
+        name: "OtherApp".into(),
+    });
+    c.publish_state(true).unwrap();
+    let state = brain.expect_state();
+    assert!(state.get("ax_focus").is_none(), "{state}");
+    // The target in front: its own focus may be reported.
+    *handles.frontmost.borrow_mut() = Some(FrontmostApp {
+        binding: APP,
+        name: "FixtureApp".into(),
+    });
+    c.publish_state(true).unwrap();
+    let state = brain.expect_state();
+    assert_eq!(state["ax_focus"]["title"], json!("Secret"));
+}
+
+#[test]
+fn the_focus_report_names_the_command_that_had_run() {
+    // The brain throws away a focus report that a later focus-moving line
+    // may have made stale: the report names the last command that ran.
+    let (mut c, mut brain, handles) = session(Mode::Drive, false);
+    *handles.focus.borrow_mut() = Some(AxFocus {
+        role: "field".into(),
+        title: "Search".into(),
+        context: None,
+        after_cmd: None,
+    });
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [{"cmd_id": "c_000000000001", "line": "type \"hi\""}]}),
+    );
+    c.pump(Duration::from_secs(1)).unwrap();
+    c.publish_state(true).unwrap();
+    let state = brain.expect_state();
+    assert_eq!(state["ax_focus"]["after_cmd"], json!("c_000000000001"));
 }
 
 #[test]

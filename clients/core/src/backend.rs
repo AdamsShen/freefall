@@ -2,8 +2,8 @@
 //! implements them for tests on any OS.
 
 use crate::plan::PlannedEvent;
-use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::privacy::{AxNode, CapturePlan, FrontmostApp, ProcessProbe, TargetBinding, WindowInfo};
+use crate::protocol::{AxElement, AxFocus, DisplayInfo, Mode};
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -79,6 +79,14 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Whether the keyboard focus sits in a password field of the app in
+    /// front. Drive mode has no bound target, so it asks the frontmost window
+    /// instead (like the Mac client's `focusIsSecure`). `None` means the
+    /// platform cannot answer, and the caller counts that as a password
+    /// field.
+    fn focused_secure(&mut self) -> Option<bool> {
+        None
+    }
 }
 
 pub trait Input {
@@ -130,10 +138,44 @@ pub trait Input {
     }
 }
 
+/// What the client reports about the machine it is driving (`client.state`).
+pub trait SystemState {
+    /// The app in front, with the name the brain may be told. None when the
+    /// platform cannot say, or when nothing is in front.
+    ///
+/// A backend that names another app in Private mode is not breaking the
+/// privacy rule by itself: the session decides what may leave the client
+    /// (`privacy::frontmost_for_wire`), so a backend may answer honestly.
+    fn frontmost(&mut self) -> Option<FrontmostApp> {
+        None
+    }
+    /// Where the pointer is, in global points. None when the platform cannot
+    /// say.
+    fn pointer(&mut self) -> Option<(f64, f64)> {
+        None
+    }
+    /// The element with keyboard focus in the app in front: what Space or
+    /// Return would press. None when nothing is focused, or when the
+    /// platform cannot say.
+    ///
+    /// The Mac client reports this in `client.state` (`ax_focus`), and the
+    /// brain's safety gate needs it: without it a line that types a space
+    /// or a line break lands on something nobody can name, so the gate
+    /// asks every time. Only the role and the name are reported, never a
+    /// field's value.
+    fn focus(&mut self) -> Option<AxFocus> {
+        None
+    }
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    /// What the client reports about the machine (`client.state`). A backend
+    /// that cannot say leaves it out: the session then reports an empty
+    /// state, as before.
+    pub state: Option<Box<dyn SystemState>>,
 }

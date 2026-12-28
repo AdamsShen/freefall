@@ -17,11 +17,15 @@ use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::playback::PlaybackGate;
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, CaptureScope, FrameGuard, FrontmostApp, TargetBinding};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
 use crate::typed::without_typed_text;
+
+/// How often the machine is read for a `client.state` report: the Mac
+/// client's timer (half a second).
+const STATE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -233,6 +237,16 @@ pub struct Client<T: Transport> {
     /// A confirm the app has not answered. Only `ConfirmPolicy::Ask` holds one.
     pending_confirm: Option<ConfirmRequest>,
     pending_confirm_deadline: Option<Instant>,
+    /// The last `client.state` that was sent, coarse pointer included. A new
+    /// report goes out only when something changed, as on the Mac, so an idle
+    /// session does not fill the wire.
+    last_state: Option<ClientState>,
+    /// The `cmd_id` of the last command this client finished. The focus
+    /// report names it, so the brain can tell a stale focus read from a
+    /// current one (as the Mac client does).
+    last_ran_cmd: Option<String>,
+    /// When the machine is read again for a `client.state`.
+    next_state_check: Instant,
 }
 
 impl<T: Transport> Client<T> {
@@ -267,6 +281,9 @@ impl<T: Transport> Client<T> {
             refusals: Vec::new(),
             pending_confirm: None,
             pending_confirm_deadline: None,
+            last_state: None,
+            last_ran_cmd: None,
+            next_state_check: Instant::now(),
             shows: Vec::new(),
             playback: PlaybackGate::default(),
         }
@@ -788,6 +805,10 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            // The brain checks which command had run when the client read
+            // the focus (as on the Mac): a focus report that names an older
+            // command than the last focus-moving line is stale.
+            self.last_ran_cmd = Some(c.cmd_id.clone());
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -800,7 +821,18 @@ impl<T: Transport> Client<T> {
         }
         let results = std::mem::take(&mut self.finished);
         self.results.extend(results.iter().cloned());
-        self.send(ev::COMMAND_RESULTS, &CommandResults { results })
+        // The commands are done: the app in front may have changed (an
+        // `open` brings one forward). The brain is told before it hears the
+        // results, so its check that the app it asked for really came
+        // forward reads a current report and not the one from before.
+        let state_error = self.publish_state(true).err();
+        self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
+        // The results are the answer the brain waits for: they go out even
+        // when the report before them failed.
+        match state_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
@@ -937,19 +969,21 @@ impl<T: Transport> Client<T> {
         })
     }
 
-    /// Whether keys would land in a password field of the bound target: the
-    /// last element line focused one, it has keyboard focus, or the last
-    /// click landed in one. Reads roles, frames and focus only (no value).
+    /// Whether keys would land in a password field: the last element line
+    /// focused one, it has keyboard focus, or the last click landed in one.
+    /// Reads roles, frames and focus only (no value).
     /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
-    /// to read it for counts as a password field. Without a target nothing
-    /// is read (no other app's tree): Background needs a target, and this
-    /// client refuses Drive, so it counts as one too.
+    /// to read it for counts as a password field.
+    ///
+    /// With a bound target (Background and Private) the target's own tree
+    /// answers. Drive mode has no target: it asks the app in front, the way
+    /// the Mac client does. Without an answer it still fails closed.
     fn types_into_secure(&mut self) -> bool {
         if self.secure_focus {
             return true;
         }
         let Some(target) = self.binding() else {
-            return true;
+            return self.b.ax.focused_secure().unwrap_or(true);
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
@@ -1216,21 +1250,114 @@ impl<T: Transport> Client<T> {
         Ok(d)
     }
 
-    /// `client.state` with the pointer and held keys. `frontmost` is the
-    /// frontmost app instance; only the target's name is ever sent.
+    /// `client.state` with the pointer and held keys. `frontmost` is the app
+    /// in front, with the name the brain may be told; the session decides
+    /// what may leave the client (`privacy::frontmost_for_wire`).
     pub fn send_state(
         &mut self,
         held: Vec<String>,
         pointer: Point,
-        frontmost: Option<TargetBinding>,
+        frontmost: Option<&FrontmostApp>,
+        focus: Option<AxFocus>,
     ) -> Result<(), String> {
         let state = ClientState {
             held,
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: focus,
         };
         self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// Report the machine to the brain (`client.state`), when something
+    /// about it changed.
+    ///
+    /// The brain needs to know which app is in front (so it can tell that
+    /// `open "X"` really brought X forward), which keys are down (so a stuck
+    /// modifier is visible to the safety gate) and where the pointer is. As
+    /// on the Mac, the pointer is reported coarsely (a 50-pixel grid) and a
+    /// report goes out only on a change, so an idle session stays quiet.
+    ///
+    /// `force` reports even when the machine was read less than a moment
+    /// ago: a command may have changed the app in front, and the brain must
+    /// hear about it at once.
+    pub fn publish_state(&mut self, force: bool) -> Result<(), String> {
+        let now = Instant::now();
+        if !force && now < self.next_state_check {
+            return Ok(());
+        }
+        self.next_state_check = now + STATE_CHECK_INTERVAL;
+        let held = self.held_keys();
+        let pointer = self.pointer_position();
+        let frontmost = self.frontmost_app();
+        let focus = self.focused_element();
+        let state = ClientState {
+            held,
+            frontmost_app: privacy::frontmost_for_wire(frontmost.as_ref(), &self.cfg.scope),
+            pointer,
+            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: focus,
+        };
+        // The coarse pointer decides whether anything changed: a pointer that
+        // moved within one cell is the same report.
+        let mut coarse = state.clone();
+        coarse.pointer = Point {
+            x: (state.pointer.x / 50.0).round() * 50.0,
+            y: (state.pointer.y / 50.0).round() * 50.0,
+        };
+        if self.last_state.as_ref() == Some(&coarse) {
+            return Ok(());
+        }
+        self.last_state = Some(coarse);
+        self.send_state(state.held, state.pointer, frontmost.as_ref(), state.ax_focus)
+    }
+
+    /// The keys the agent holds down right now (`client.state`).
+    pub fn held_keys(&self) -> Vec<String> {
+        self.b.input.held()
+    }
+
+    /// Where the pointer is, in global points. (0, 0) when the platform
+    /// cannot say: the brain only uses the pointer coarsely.
+    pub fn pointer_position(&mut self) -> Point {
+        match self.b.state.as_mut().and_then(|state| state.pointer()) {
+            Some((x, y)) => Point { x, y },
+            None => Point { x: 0.0, y: 0.0 },
+        }
+    }
+
+    /// The app in front, with the name the brain may be told. None when the
+    /// platform cannot say, or when nothing is in front.
+    pub fn frontmost_app(&mut self) -> Option<FrontmostApp> {
+        self.b.state.as_mut().and_then(|state| state.frontmost())
+    }
+
+    /// The element with keyboard focus in the app in front, as the Mac
+    /// client reports it: the role and the name, never a value.
+    ///
+    /// The brain's safety gate needs it: a line that types a space or a
+    /// line break lands on whatever has focus, and without a name for it
+    /// the gate asks every time.
+    ///
+    /// In Private mode the focus is read from the bound target only, and
+    /// only while that target is in front: another app's element name
+    /// never leaves the client.
+    pub fn focused_element(&mut self) -> Option<AxFocus> {
+        let mut focus = self.b.state.as_mut().and_then(|state| state.focus())?;
+        // The command that had run when the focus was read: the brain
+        // throws away a focus report that a later focus-moving line may
+        // have made stale (as the Mac client does).
+        focus.after_cmd = self.last_ran_cmd.clone();
+        let scope = self.cfg.scope.clone();
+        match scope {
+            // The bound target's own focus, and only while it is in front.
+            CaptureScope::Private { binding, .. } => {
+                let front = self.frontmost_app()?;
+                (front.binding == binding).then_some(focus)
+            }
+            CaptureScope::FullScreen { .. } => Some(focus),
+        }
     }
 
     /// The CLI prints these once at exit, after releasing input.

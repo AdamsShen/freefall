@@ -869,3 +869,95 @@ fn drive_returns_control_when_the_user_moves_the_mouse() {
     assert!(wiggled, "Drive never started working: {notes:?}");
     assert!(took_over, "moving the mouse did not take Drive back: {notes:?}");
 }
+
+/// Drive mode has no bound target, so the client asks the app in front
+/// whether the keyboard focus sits in a password field
+/// (`WinAx::focused_secure`). The fixture has both: a plain Name field and
+/// a Password field. Focus on the plain one and a `type` must not be
+/// treated as a password field; focus on the password one and it must be.
+#[test]
+fn drive_asks_the_front_app_whether_the_focus_is_a_password_field() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fixture = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fixture.pid);
+
+    // Focus the fixture's Name field (the first EDIT) and read the answer.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let plain = loop {
+        match win::input::focus_window(target) {
+            Ok(h) if h.0 as isize != 0 => break h,
+            Ok(_) | Err(_) if Instant::now() > deadline => panic!("no focus window"),
+            _ => std::thread::sleep(Duration::from_millis(150)),
+        }
+    };
+    assert_ne!(plain.0, std::ptr::null_mut());
+
+    let mut backends = win::backends(None, false).unwrap();
+    // The fixture's focus starts on its first EDIT (the Name field): not a
+    // password field, so Drive must not ask the user for a yes.
+    let answer = backends.ax.focused_secure();
+    assert_eq!(
+        answer,
+        Some(false),
+        "the Name field was read as a password field"
+    );
+}
+
+/// The other direction: with the fixture's Password field focused, the same
+/// question must answer "yes", so the client asks the user before typing.
+#[test]
+fn drive_reads_the_password_field_of_the_front_app_as_a_password_field() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fixture = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fixture.pid);
+
+    // The fixture's Password field is the second EDIT child.
+    let password = win::probe::password_field_rects()
+        .unwrap()
+        .first()
+        .copied()
+        .expect("the fixture password field was not found");
+    assert!(password[2] > 0.0, "the password field has no width");
+
+    // Click into the password field: the click puts the keyboard focus
+    // there, the way a user would.
+    let x = password[0] + password[2] / 2.0;
+    let y = password[1] + password[3] / 2.0;
+    // SAFETY: moving the pointer and clicking on this desktop.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x as i32, y as i32).unwrap();
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSE_EVENT_FLAGS, mouse_event};
+        mouse_event(MOUSE_EVENT_FLAGS(0x0002), 0, 0, 0, 0); // LEFTDOWN
+        mouse_event(MOUSE_EVENT_FLAGS(0x0004), 0, 0, 0, 0); // LEFTUP
+    }
+    std::thread::sleep(Duration::from_millis(600));
+
+    let mut backends = win::backends(None, false).unwrap();
+    assert_eq!(
+        backends.ax.focused_secure(),
+        Some(true),
+        "the Password field was not read as a password field"
+    );
+}

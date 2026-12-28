@@ -11,8 +11,8 @@ use crate::disclosure;
 use crate::playback::VoicePacket;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{
-    BrainEvent, ClockReport, Commands, InkDraw, LiveActivity, LiveState, LiveTranscript, Mode, SafetyEvent,
-    SessionCreated, TaskId, TaskNotes, TaskOrigin,
+    BrainEvent, ClockReport, Commands, InkDraw, LiveActivity, LiveState, LiveTranscript, Mode, SafetyEvent, SessionCreated,
+    TaskId, TaskNotes, TaskOrigin,
 };
 use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, UserMonitor};
@@ -301,6 +301,9 @@ impl<T: Transport> Host<T> {
             self.client.capture_once()?;
             self.last_frame = Instant::now();
         }
+        // The machine may have changed without a command (the user switched
+        // apps). The session sends a report only when something changed.
+        self.client.publish_state(false)?;
         events.extend(self.drain_local());
         Ok(events)
     }
@@ -777,5 +780,217 @@ mod tests {
         assert!(started && stopped, "Live start/stop did not reach the brain");
         assert!(frames >= 2, "the brain received only {frames} screen frames");
         assert_eq!(frames_after_stop, 0, "frames continued after Live stopped");
+    }
+
+    #[test]
+    fn the_client_reports_the_app_in_front_and_the_keys_it_holds() {
+        // The brain needs to know which app is in front (to tell that
+        // `open "X"` really brought X forward) and which keys are down (so a
+        // stuck modifier is visible to the safety gate).
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            assert!(!create.contains("\"target_app\""), "{create}");
+            let created = json!({"session": "s_1", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            let mut states = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && states.len() < 1 {
+                if let Ok(Some(Incoming::Text(text))) = brain.recv(Duration::from_millis(200))
+                    && text.contains(ev::CLIENT_STATE)
+                {
+                    states.push(text);
+                }
+            }
+            states
+        });
+
+        let (backends, handles) = fakes::backends(None);
+        *handles.frontmost.borrow_mut() = Some(crate::privacy::FrontmostApp {
+            binding: crate::privacy::TargetBinding {
+                pid: 99,
+                start_time: 5,
+            },
+            name: "FixtureApp".into(),
+        });
+        *handles.pointer.borrow_mut() = Some((120.0, 240.0));
+        let (mut host, _) = Host::connect_with(
+            HostOptions::new("test", "ws://127.0.0.1:9/v1/session"),
+            transport,
+            backends,
+            Box::new(Vec::new),
+        )
+        .unwrap();
+        host.poll(Duration::from_millis(50)).unwrap();
+        let states = brain_side.join().unwrap();
+        assert_eq!(states.len(), 1, "the client reported {states:?}");
+        assert!(states[0].contains("\"frontmost_app\":\"FixtureApp\""), "{}", states[0]);
+        assert!(states[0].contains("\"pointer\""), "{}", states[0]);
+    }
+
+    #[test]
+    fn an_unchanged_machine_is_not_reported_again() {
+        // As on the Mac, a report goes out only when something changed: an
+        // idle session does not fill the wire.
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            let created = json!({"session": "s_1", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            let mut states = 0;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok(Some(Incoming::Text(text))) = brain.recv(Duration::from_millis(200))
+                    && text.contains(ev::CLIENT_STATE)
+                {
+                    states += 1;
+                }
+            }
+            states
+        });
+
+        let (backends, handles) = fakes::backends(None);
+        *handles.frontmost.borrow_mut() = Some(crate::privacy::FrontmostApp {
+            binding: crate::privacy::TargetBinding {
+                pid: 99,
+                start_time: 5,
+            },
+            name: "FixtureApp".into(),
+        });
+        let (mut host, _) = Host::connect_with(
+            HostOptions::new("test", "ws://127.0.0.1:9/v1/session"),
+            transport,
+            backends,
+            Box::new(Vec::new),
+        )
+        .unwrap();
+        for _ in 0..10 {
+            host.poll(Duration::from_millis(20)).unwrap();
+        }
+        assert_eq!(brain_side.join().unwrap(), 1, "the client reported the same state again");
+    }
+
+    #[test]
+    fn the_keys_the_agent_holds_are_reported() {
+        // A stuck modifier must be visible to the brain's safety gate: it
+        // decides whether `press delete` under a held ctrl is a delete.
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            let created = json!({"session": "s_1", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            let mut states = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && states.len() < 2 {
+                if let Ok(Some(Incoming::Text(text))) = brain.recv(Duration::from_millis(200))
+                    && text.contains(ev::CLIENT_STATE)
+                {
+                    states.push(text);
+                }
+            }
+            states
+        });
+
+        let (backends, handles) = fakes::backends(None);
+        let (mut host, _) = Host::connect_with(
+            HostOptions::new("test", "ws://127.0.0.1:9/v1/session"),
+            transport,
+            backends,
+            Box::new(Vec::new),
+        )
+        .unwrap();
+        host.poll(Duration::from_millis(20)).unwrap();
+        // The agent holds ctrl down.
+        handles
+            .held
+            .borrow_mut()
+            .apply(&crate::plan::PlannedEvent::KeyDown {
+                key: "control".into(),
+            });
+        // A key the agent holds is what the gate must see at once: the
+        // report goes out without waiting for the next half-second tick.
+        host.client.publish_state(true).unwrap();
+        let states = brain_side.join().unwrap();
+        assert!(states.len() >= 2, "the client reported {states:?}");
+        assert!(
+            states.iter().any(|s| s.contains("\"held\":[\"control\"]")),
+            "the held key was not reported: {states:?}"
+        );
+    }
+
+    #[test]
+    fn the_app_in_front_is_reported_before_the_commands_are() {
+        // The brain checks, after an `open`, that the app it asked for really
+        // came forward. That check reads the app in front from the report, so
+        // the report must reach the brain before the results that say the
+        // open ran: otherwise the brain reads the app that was in front
+        // before the open and refuses to believe it.
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let Ok(Some(Incoming::Text(_))) = brain.recv(Duration::from_secs(5)) else {
+                panic!("no session.create");
+            };
+            let created = json!({"session": "s_1", "brain": "test", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            // A command for the client to run.
+            brain
+                .send_text(encode(
+                    ev::COMMANDS,
+                    Some("s_1"),
+                    1.0,
+                    2,
+                    &json!({"cmds": [{"cmd_id": "c1", "line": "say \"hi\"", "frame_seq": 1}]}),
+                ))
+                .unwrap();
+            let mut order = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && !order.contains(&"results") {
+                if let Ok(Some(Incoming::Text(text))) = brain.recv(Duration::from_millis(200)) {
+                    if text.contains(ev::CLIENT_STATE) {
+                        order.push("state");
+                    } else if text.contains(ev::COMMAND_RESULTS) {
+                        order.push("results");
+                    }
+                }
+            }
+            order
+        });
+
+        let (backends, handles) = fakes::backends(None);
+        *handles.frontmost.borrow_mut() = Some(crate::privacy::FrontmostApp {
+            binding: crate::privacy::TargetBinding {
+                pid: 99,
+                start_time: 5,
+            },
+            name: "Notepad".into(),
+        });
+        let (mut host, _) = Host::connect_with(
+            HostOptions::new("test", "ws://127.0.0.1:9/v1/session"),
+            transport,
+            backends,
+            Box::new(Vec::new),
+        )
+        .unwrap();
+        // The client runs the command and answers.
+        host.poll(Duration::from_millis(200)).unwrap();
+        let order = brain_side.join().unwrap();
+        assert!(
+            order.iter().position(|s| *s == "state") < order.iter().position(|s| *s == "results"),
+            "the order was {order:?}, the brain must hear the machine before the results"
+        );
     }
 }

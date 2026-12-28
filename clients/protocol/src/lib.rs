@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use brain::{
-    ClockReport, InkDraw, InkShape, LiveActivity, LiveState, LiveTranscript, RoutinePlan, SafetyEvent, Speaker, TaskId,
+    AxFocus, ClockReport, InkDraw, InkShape, LiveActivity, LiveState, LiveTranscript, RoutinePlan, SafetyEvent, Speaker,
+    TaskId,
 };
 
 pub const SESSION_PATH: &str = "/v1/session";
@@ -282,6 +283,11 @@ pub struct ClientState {
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// The element with keyboard focus in the target app (the frontmost app
+    /// without a target): what Space or Return would press. The role and
+    /// the name only, never a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_focus: Option<AxFocus>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

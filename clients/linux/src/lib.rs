@@ -380,6 +380,9 @@ mod linux {
                         ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
+                        // The Linux client does not report the machine yet
+                        // (`client.state`); it has always sent nothing here.
+                        state: None,
                     },
                     target,
                     monitor,
@@ -423,6 +426,9 @@ mod linux {
                         ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
+                        // The Linux client does not report the machine yet
+                        // (`client.state`); it has always sent nothing here.
+                        state: None,
                     },
                     target,
                     monitor,
