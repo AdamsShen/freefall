@@ -10,7 +10,14 @@ import pytest
 
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
-from freefall.live.agent import ACT_LINE_LIMIT, LIVE_PROMPT, TOOLS, WINDOWS_OPEN_TARGETS, LiveAgent
+from freefall.live.agent import (
+    ACT_LINE_LIMIT,
+    LIVE_PROMPT,
+    OPEN_DEDUPE_S,
+    TOOLS,
+    WINDOWS_OPEN_TARGETS,
+    LiveAgent,
+)
 from freefall.live.base import LiveEvent
 from freefall.live.fake import FakeLiveBackend
 
@@ -120,3 +127,35 @@ def test_waiting_for_a_reply_does_not_extend_the_checked_batch():
     act.side_effect = acknowledge
     reply = asyncio.run(agent.tool_act(lines))
     assert reply["ok"] and len(reply["done"]) == act.await_count == ACT_LINE_LIMIT
+
+
+def test_one_spoken_open_is_not_executed_twice_by_a_repeated_model_call():
+    async def run():
+        agent, act, _turns, _resolve = recording_agent()
+        now = [10.0]
+        agent.s.clock = SimpleNamespace(now=lambda: now[0])
+        act.return_value = ["open browser (ok)"]
+
+        first = await agent.tool_act(['open "browser"'])
+        second = await agent.tool_act(['open "浏览器"'])
+
+        assert first == second == {"ok": True, "done": ["open browser (ok)"]}
+        assert act.await_count == 1
+
+    asyncio.run(run())
+
+
+def test_a_later_open_is_not_swallowed_by_the_dedupe_window():
+    async def run():
+        agent, act, _turns, _resolve = recording_agent()
+        now = [10.0]
+        agent.s.clock = SimpleNamespace(now=lambda: now[0])
+        act.return_value = ["open browser (ok)"]
+
+        await agent.tool_act(['open "browser"'])
+        now[0] += OPEN_DEDUPE_S + 0.1
+        await agent.tool_act(['open "browser"'])
+
+        assert act.await_count == 2
+
+    asyncio.run(run())

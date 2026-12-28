@@ -89,6 +89,10 @@ ECHO_BLOCK_SHARE = 0.55
 # How long a user-activity signal heard during agent speech waits for the
 # first transcript words before it is trusted as a real barge-in.
 BARGE_CONFIRM_S = 0.45
+# A realtime model can send the same open again while its own reply is still
+# playing (especially through speaker echo). Two identical successful opens
+# this close are one spoken request, not two windows.
+OPEN_DEDUPE_S = 6.0
 
 
 def _echo_words(text: str) -> set[str]:
@@ -365,6 +369,7 @@ class LiveAgent:
         # and never runs a second time.
         self._answered: dict[str, dict] = {}
         self.repeated_calls = 0
+        self._recent_opens: dict[str, tuple[float, str]] = {}
         self.loops: list[asyncio.Task] = []
         self.audio_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=500)
         self.act_lock = asyncio.Lock()
@@ -925,14 +930,41 @@ class LiveAgent:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    open_key = None
+                    if len(batch) == 1:
+                        parsed = parse_line(resolved)
+                        if isinstance(parsed, Command) and parsed.verb == "open":
+                            target = " ".join(str(parsed.args.get("text", "")).split()).casefold()
+                            if target.endswith(".exe"):
+                                target = target[:-4]
+                            open_key = {
+                                "浏览器": "browser",
+                                "默认浏览器": "browser",
+                                "default browser": "browser",
+                                "web browser": "browser",
+                                "微信": "wechat",
+                                "weixin": "wechat",
+                            }.get(target, target)
+                            now = self.s.clock.now()
+                            recent = self._recent_opens.get(open_key)
+                            if recent is not None and now - recent[0] <= OPEN_DEDUPE_S:
+                                self.trace.append({"t": round(now, 3), "repeated_open": True})
+                                print("Live duplicate open suppressed", file=sys.stderr, flush=True)
+                                return {"ok": True, "done": [recent[1]]}
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
-                    self.last_act_t = self.s.clock.now()
+                    now = self.s.clock.now()
+                    self.last_act_t = now
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+                    if open_key is not None:
+                        self._recent_opens = {
+                            key: seen for key, seen in self._recent_opens.items() if now - seen[0] <= OPEN_DEDUPE_S
+                        }
+                        self._recent_opens[open_key] = (now, status)
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
