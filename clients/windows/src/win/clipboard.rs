@@ -86,30 +86,30 @@ fn open_clipboard(owner: HWND) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    Err("clipboard_busy".into())
+    Err("copy_failed".into())
 }
 
 pub fn copy_png(png: &[u8]) -> Result<(), String> {
-    if png.len() > 12 * 1024 * 1024 { return Err("clipboard_invalid_image".into()); }
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("clipboard_invalid_image".into()); }
+    if png.len() > 12 * 1024 * 1024 { return Err("copy_failed".into()); }
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("copy_failed".into()); }
     let mut png = png.to_vec();
     // WIC uses the already initialized session worker COM apartment. No screen is read.
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-            .map_err(|_| "clipboard_decoder_unavailable")?;
-        let stream = factory.CreateStream().map_err(|_| "clipboard_invalid_image")?;
-        stream.InitializeFromMemory(&mut png).map_err(|_| "clipboard_invalid_image")?;
+            .map_err(|_| "copy_failed")?;
+        let stream = factory.CreateStream().map_err(|_| "copy_failed")?;
+        stream.InitializeFromMemory(&mut png).map_err(|_| "copy_failed")?;
         let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
-            .map_err(|_| "clipboard_invalid_image")?;
-        let frame = decoder.GetFrame(0).map_err(|_| "clipboard_invalid_image")?;
+            .map_err(|_| "copy_failed")?;
+        let frame = decoder.GetFrame(0).map_err(|_| "copy_failed")?;
         let (mut width, mut height) = (0u32, 0u32);
-        frame.GetSize(&mut width, &mut height).map_err(|_| "clipboard_invalid_image")?;
+        frame.GetSize(&mut width, &mut height).map_err(|_| "copy_failed")?;
         if width == 0 || height == 0 || width > 8192 || height > 8192 || u64::from(width) * u64::from(height) > 16_777_216 {
-            return Err("clipboard_invalid_image".into());
+            return Err("copy_failed".into());
         }
-        let converter = factory.CreateFormatConverter().map_err(|_| "clipboard_invalid_image")?;
+        let converter = factory.CreateFormatConverter().map_err(|_| "copy_failed")?;
         converter.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
-            .map_err(|_| "clipboard_invalid_image")?;
+            .map_err(|_| "copy_failed")?;
         let stride = width * 4;
         let mut dib = vec![0u8; 40 + (stride * height) as usize];
         dib[0..4].copy_from_slice(&40u32.to_le_bytes());
@@ -118,10 +118,10 @@ pub fn copy_png(png: &[u8]) -> Result<(), String> {
         dib[12..14].copy_from_slice(&1u16.to_le_bytes());
         dib[14..16].copy_from_slice(&32u16.to_le_bytes());
         dib[20..24].copy_from_slice(&(stride * height).to_le_bytes());
-        converter.CopyPixels(std::ptr::null(), stride, &mut dib[40..]).map_err(|_| "clipboard_invalid_image")?;
-        let mut allocation = Allocation(GlobalAlloc(GMEM_MOVEABLE, dib.len()).map_err(|_| "clipboard_unavailable")?);
+        converter.CopyPixels(std::ptr::null(), stride, &mut dib[40..]).map_err(|_| "copy_failed")?;
+        let mut allocation = Allocation(GlobalAlloc(GMEM_MOVEABLE, dib.len()).map_err(|_| "copy_failed")?);
         let data = GlobalLock(allocation.0);
-        if data.is_null() { return Err("clipboard_unavailable".into()); }
+        if data.is_null() { return Err("copy_failed".into()); }
         std::ptr::copy_nonoverlapping(dib.as_ptr(), data.cast(), dib.len());
         let _ = GlobalUnlock(allocation.0);
         // EmptyClipboard needs an HWND owned by this process for SetClipboardData.
@@ -129,11 +129,11 @@ pub fn copy_png(png: &[u8]) -> Result<(), String> {
         register_owner_class();
         let mut class_name: Vec<u16> = OWNER_CLASS.encode_utf16().chain(std::iter::once(0)).collect();
         let owner = ClipboardWindow(CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::PCWSTR(class_name.as_mut_ptr()), w!("Freefall clipboard"),
-            WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).map_err(|_| "clipboard_unavailable")?);
+            WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).map_err(|_| "copy_failed")?);
         open_clipboard(owner.0)?;
         let _clipboard = Clipboard;
-        EmptyClipboard().map_err(|_| "clipboard_unavailable")?;
-        SetClipboardData(8, Some(HANDLE(allocation.0.0))).map_err(|_| "clipboard_unavailable")?; // CF_DIB
+        EmptyClipboard().map_err(|_| "copy_failed")?;
+        SetClipboardData(8, Some(HANDLE(allocation.0.0))).map_err(|_| "copy_failed")?; // CF_DIB
         allocation.0 = HGLOBAL::default(); // ownership passed to Windows
     }
     Ok(())

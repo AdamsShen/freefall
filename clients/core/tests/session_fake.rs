@@ -38,11 +38,11 @@ fn image_copy_obeys_mode_and_requires_the_brain_crop() {
         } else {
             assert_eq!(rows[0]["observed"]["via"], "clipboard");
             assert_eq!(*h.pictures.borrow(), [b"\x89PNG\r\n\x1a\n".to_vec()]);
-            assert_eq!(rows[1]["error"], "clipboard_missing_image");
+            assert_eq!(rows[1]["error"], "bad_command: copy came without a picture");
         }
         if mode != Mode::Guide {
-            assert_eq!(rows[1]["error"], "clipboard_missing_image");
-            assert_eq!(rows[2]["error"], "clipboard_invalid_image");
+            assert_eq!(rows[1]["error"], "bad_command: copy came without a picture");
+            assert_eq!(rows[2]["error"], "bad_command: copy came without a picture");
         }
         assert!(h.posted.borrow().is_empty());
     }

@@ -106,7 +106,7 @@ pub trait Input {
     }
     /// Write the brain-cropped PNG to the native image clipboard. No capture.
     fn copy_picture(&mut self, _png: &[u8]) -> Result<&'static str, String> {
-        Err("clipboard_unavailable".into())
+        Err("copy_failed".into())
     }
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
