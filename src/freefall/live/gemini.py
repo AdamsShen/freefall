@@ -22,6 +22,34 @@ from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
 
 
+LIVE_LANGUAGE_CODES = {
+    "en": "en-US",
+    "es": "es-ES",
+    "fr": "fr-FR",
+    "de": "de-DE",
+    "pt": "pt-BR",
+    "ar": "ar-EG",
+    "hi": "hi-IN",
+    "zh": "zh-CN",
+    "ja": "ja-JP",
+    "ko": "ko-KR",
+    "ru": "ru-RU",
+    "it": "it-IT",
+    "nl": "nl-NL",
+    "pl": "pl-PL",
+    "tr": "tr-TR",
+    "uk": "uk-UA",
+}
+
+
+def live_language_code(code: str | None) -> str | None:
+    """Map Freefall's short language setting to a Gemini Live BCP-47 code."""
+    value = (code or "").strip().lower()
+    if not value or value == "auto":
+        return None
+    return LIVE_LANGUAGE_CODES.get(value, value)
+
+
 def usage_from(meta: dict[str, Any]) -> Usage:
     """`usageMetadata` -> Usage. Each turn bills the whole context window."""
     u = Usage()
@@ -66,6 +94,7 @@ class GeminiLiveBackend:
         proactive_video: bool = False,
         thinking_level: str | None = None,
         media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
+        language_code: str | None = None,
     ):
         if not api_key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
@@ -83,6 +112,7 @@ class GeminiLiveBackend:
             proactive_video=proactive_video,
             thinking_level=thinking_level,
             media_resolution=media_resolution,
+            language_code=language_code,
             max_reconnects=1_000_000,
         )
         self.session: GeminiLiveSession | None = None
@@ -199,5 +229,6 @@ def create(model: str, config, **kw) -> GeminiLiveBackend:
         model or "gemini-live-1",
         api_key=config.live_api_key("gemini"),
         base_url=config.base_url("gemini") or DEFAULT_BASE_URL,
+        language_code=live_language_code(getattr(config, "stt_language", None)),
         **kw,
     )

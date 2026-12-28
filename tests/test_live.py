@@ -43,6 +43,14 @@ def test_live_key_is_independent_of_the_app_planner_key(monkeypatch, spec, vendo
     assert make_backend(spec, cfg)._key == "live-key"
 
 
+def test_gemini_live_uses_the_apps_spoken_language(monkeypatch):
+    monkeypatch.setenv("FREEFALL_APP_LIVE_GEMINI_API_KEY", "live-key")
+
+    backend = make_backend("gemini-live:gemini-live-1", Config(stt_language="zh"))
+
+    assert backend.config.language_code == "zh-CN"
+
+
 FIXTURE = [
     dict(role="AXStaticText", value="Fixture", x=907, y=526, w=54, h=20),
     dict(role="AXTextField", placeholder="Search", id="search-field", x=907, y=558, w=259, h=20),

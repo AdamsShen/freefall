@@ -669,6 +669,108 @@ def test_chinese_echo_of_agent_voice_does_not_cancel_act():
     asyncio.run(run())
 
 
+def test_voice_activity_before_a_delayed_echo_transcript_does_not_cancel_act():
+    """The real Windows event order has VAD first and transcription later.
+
+    While the agent is speaking, its echoed voice can start the VAD timer
+    before Google returns any words. The timer must not turn that unknown
+    voice into a confirmed user interruption and cancel the running action.
+    """
+    async def run():
+        agent, s, sock, started, release, ran = _slow_duplex_agent()
+        agent.barge_confirm_s = 0.05
+        await agent.start()
+        try:
+            _push(
+                sock,
+                {"event_type": "output.transcript.start", "transcript_id": "m1", "source": "model"},
+                {"event_type": "output.transcript.delta", "transcript_id": "m1", "text": "好的，我马上为您打开浏览器。"},
+                {"event_type": "output.transcript.stop", "transcript_id": "m1"},
+                VOICE,
+                {
+                    "event_type": "function_call",
+                    "call_id": "c1",
+                    "name": "act",
+                    "arguments": {"lines": ['open "msedge"']},
+                },
+            )
+            await asyncio.wait_for(started.wait(), 1)
+
+            # The microphone hears the speaker before transcription catches up.
+            _push(sock, USER_TALKS)
+            await asyncio.sleep(0.08)
+            await _settle()
+            assert not _interrupts(s)
+            assert agent.metrics.interrupts == 0
+            assert _results(sock) == {}
+            assert len(ran) == 1
+
+            _push(sock, *_echo_transcript("好的，我马上为您打开浏览器。", tid="e1"))
+            await _settle()
+            assert agent.metrics.echo_suppressed >= 1
+            assert not _interrupts(s)
+            assert _results(sock) == {}
+
+            release.set()
+            await _settle()
+            assert _results(sock)["c1"]["ok"] is True
+            assert len(ran) == 1
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def _slow_duplex_agent():
+    """The standard full-duplex fake, with its action-release event exposed."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from freefall.capture.ring import FrameRing
+    from freefall.clock import SessionClock
+    from freefall.live.agent import LiveAgent
+
+    sock = FakeSocket()
+    b, _ = backend(sock)
+    started, release = asyncio.Event(), asyncio.Event()
+    ran: list[list[str]] = []
+
+    async def live_act(lines):
+        ran.append(lines)
+        started.set()
+        await release.wait()
+        return [f"{lines[-1]} (ok)"]
+
+    @contextmanager
+    def live_turn():
+        yield True
+
+    s = SimpleNamespace(
+        ring=FrameRing(),
+        clock=SessionClock(),
+        live=None,
+        emit=AsyncMock(),
+        emit_media=AsyncMock(),
+        live_act=live_act,
+        live_turn=live_turn,
+    )
+    agent = LiveAgent(s, b, None, None, speak=True)
+    agent._resolve_line = AsyncMock(side_effect=lambda line: (line, None))
+    s.stop = AsyncMock(side_effect=lambda *a, **k: agent.cancel_tools())
+    return agent, s, sock, started, release, ran
+
+
+def test_playback_delay_is_included_when_deciding_whether_the_agent_is_audible():
+    from freefall.live.agent import ECHO_TAIL_S, PLAYBACK_SLACK_S
+
+    agent, _, _, _, _ = _duplex_agent()
+    agent.playing_until = 10.0
+
+    assert agent._agent_audible(10.0 + PLAYBACK_SLACK_S + ECHO_TAIL_S - 0.01)
+    assert not agent._agent_audible(10.0 + PLAYBACK_SLACK_S + ECHO_TAIL_S + 0.01)
+
+
 def test_echo_stop_word_does_not_stop_the_session():
     async def run():
         agent, s, sock, _, _ = _duplex_agent()
@@ -764,13 +866,14 @@ def test_short_new_target_is_not_mistaken_for_chinese_playback_echo(reply, utter
 def test_user_can_repeat_a_command_once_playback_and_echo_tail_end():
     async def run():
         from freefall.live.base import LiveEvent
-        from freefall.live.agent import ECHO_TAIL_S
+        from freefall.live.agent import ECHO_TAIL_S, PLAYBACK_SLACK_S
 
         agent, s, _, _, _ = _duplex_agent()
         try:
             await agent._on_event(LiveEvent("transcript_out", text="打开微信"))
             # Audio has finished, but its transcript is still in the six-second history.
-            agent.playing_until = s.clock.now() - ECHO_TAIL_S - 0.01
+            # Account for the client playback delay before the user repeats it.
+            agent.playing_until = s.clock.now() - PLAYBACK_SLACK_S - ECHO_TAIL_S - 0.01
             await agent._on_event(LiveEvent("transcript_in", text="打开微信", final=True))
             user_lines = [
                 c.kwargs["text"]

@@ -497,6 +497,12 @@ def test_live_ws_url_and_setup_payload():
     assert setup["tools"][0]["functionDeclarations"][0]["name"] == "act"
 
 
+def test_live_setup_can_pin_the_speech_language():
+    msg = build_setup_message("gemini-live-1", LiveSessionConfig(language_code="zh-CN"))
+
+    assert msg["setup"]["generationConfig"]["speechConfig"] == {"languageCode": "zh-CN"}
+
+
 @pytest.mark.parametrize("mode", ["planner", "unpaced", "live"])
 def test_live_typed_turn_carries_its_images_inline(mode):
     # A typed turn's images go inside the clientContent user turn, before its

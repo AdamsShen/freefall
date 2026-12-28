@@ -10,7 +10,7 @@ import pytest
 
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
-from freefall.live.agent import ACT_LINE_LIMIT, LIVE_PROMPT, TOOLS, LiveAgent
+from freefall.live.agent import ACT_LINE_LIMIT, LIVE_PROMPT, TOOLS, WINDOWS_OPEN_TARGETS, LiveAgent
 from freefall.live.base import LiveEvent
 from freefall.live.fake import FakeLiveBackend
 
@@ -43,6 +43,19 @@ def test_live_agent_is_told_to_open_apps_with_the_act_tool():
     assert 'open "App or folder"' in LIVE_PROMPT
     assert "call `act` with `open" in LIVE_PROMPT
     assert 'open "app, folder, or URL"' in act.description
+
+
+def test_windows_live_targets_resolve_the_browser_and_wechat_names():
+    assert 'open "browser"' in WINDOWS_OPEN_TARGETS
+    assert "never explorer or File Explorer" in WINDOWS_OPEN_TARGETS
+    assert 'open "WeChat"' in WINDOWS_OPEN_TARGETS
+
+
+def test_live_agent_is_told_to_match_the_users_language_and_answer_the_actual_request():
+    assert "Reply in the language of the user's latest actual request" in LIVE_PROMPT
+    assert "If the user speaks Chinese, reply in Chinese, not English" in LIVE_PROMPT
+    assert "Do not treat your own voice, background speech, or a screen change as a user request" in LIVE_PROMPT
+    assert "never guess words that are missing or still being spoken" in LIVE_PROMPT
 
 
 @pytest.mark.parametrize("multiline", [False, True])

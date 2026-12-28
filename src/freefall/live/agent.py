@@ -35,11 +35,16 @@ from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
+WINDOWS_OPEN_TARGETS = """On Windows, a request to open the browser (浏览器) means the web browser: use open "browser", never explorer or File Explorer. Use open "WeChat" for 微信; the Windows client resolves it to the installed WeChat app."""
+
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Reply in one short, complete sentence; never stop mid-word or mid-phrase, and never read out coordinates.
+Act with tools as soon as the request is clear, even mid-sentence, but never guess words that are missing or still being spoken; harmless steps need no permission. Reply in one short, complete sentence; never stop mid-word or mid-phrase, and never read out coordinates.
+
+Reply in the language of the user's latest actual request. If the user speaks Chinese, reply in Chinese, not English. The language of these instructions, the screen, or a tool result must not change your reply language. Answer that request rather than describing unrelated screen content. Do not treat your own voice, background speech, or a screen change as a user request, and ask briefly if the request is unclear instead of guessing.
 
 When the user asks to open or switch to an app or folder, or to open a link, call `act` with `open "<name>"` in the same turn. Do not only describe what you are about to do. After an action, use `check` to confirm the result when the screen should have changed.
+{WINDOWS_OPEN_TARGETS if sys.platform == "win32" else ""}
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
@@ -380,6 +385,11 @@ class LiveAgent:
         # non-echo transcript has confirmed a real barge-in yet.
         self._pending_barge: asyncio.Task | None = None
         self._pending_transcript = ""
+        # A tool may be midway through an authorized action while the mic
+        # hears the agent's own speech. In that case VAD alone is not enough
+        # to call it a user interruption: wait for words that do not match
+        # the agent, and let the normal activity-end path drop unknown noise.
+        self._pending_requires_words = False
         self._echo_activity_until = 0.0
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
@@ -440,7 +450,11 @@ class LiveAgent:
 
     def _agent_audible(self, at: float) -> bool:
         """True while the client can still be playing agent voice."""
-        return self.speak and at <= self.playing_until + ECHO_TAIL_S
+        # The client starts and buffers playback after audio reaches it.
+        # PLAYBACK_SLACK_S is the same allowance already used for barge-in;
+        # the echo may return after the estimated end of the server side
+        # stream, so include the tail as well.
+        return self.speak and at <= self.playing_until + PLAYBACK_SLACK_S + ECHO_TAIL_S
 
     def _is_echo(self, at: float, text: str) -> bool:
         if not self._agent_audible(at) or not self._recent_agent_text:
@@ -455,6 +469,7 @@ class LiveAgent:
         self.metrics.echo_suppressed += 1
         self._echo_activity_until = at + 1.0
         self.trace.append({"t": round(at, 3), "echo_suppressed": True})
+        print("Live echo suppressed", file=sys.stderr, flush=True)
 
     def _cancel_pending_barge(self) -> None:
         task = self._pending_barge
@@ -462,13 +477,16 @@ class LiveAgent:
         if task is not None and task is not asyncio.current_task() and not task.done():
             task.cancel()
         self._pending_transcript = ""
+        self._pending_requires_words = False
 
-    def _start_pending_barge(self) -> None:
+    def _start_pending_barge(self, *, require_words: bool = False) -> None:
         """User activity during agent playback may be the agent's own echo.
         Wait briefly for transcript words (which separate echo from a real
         interruption) before cancelling tool calls or dropping the voice."""
         if self._pending_barge is not None and not self._pending_barge.done():
+            self._pending_requires_words = self._pending_requires_words or require_words
             return
+        self._pending_requires_words = require_words
         self._pending_barge = asyncio.create_task(self._barge_timeout())
 
     async def _barge_timeout(self) -> None:
@@ -478,6 +496,11 @@ class LiveAgent:
             return
         if self.closed:
             return
+        if self._pending_requires_words:
+            # A tool is running. An activity-only window can be the speaker
+            # leaking into the microphone; wait until a distinct transcript
+            # confirms a user interruption or activity ends and clears it.
+            await asyncio.Event().wait()
         self._pending_barge = None
         # No echo-like transcript arrived: treat the activity as genuine user
         # speech that has not been transcribed yet, and barge in now.
@@ -591,6 +614,8 @@ class LiveAgent:
         s = self.s
         now = s.clock.now()
         if ev.kind == "tool_call":
+            safe_name = ev.name if ev.name in {"act", "find", "check", "say", "task", "draw"} else "unknown"
+            print(f"Live tool call: {safe_name}", file=sys.stderr, flush=True)
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
                 # second click. A running call answers when it finishes.
@@ -607,6 +632,8 @@ class LiveAgent:
             self.tasks.add(t)
             if ev.call_id:
                 self._tool_tasks[ev.call_id] = t
+                if self._pending_barge is not None and not self._pending_barge.done():
+                    self._pending_requires_words = True
 
             def _done(task: asyncio.Task, cid: str = ev.call_id) -> None:
                 self.tasks.discard(task)
@@ -673,7 +700,7 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 if self.duplex and self._agent_audible(now):
-                    self._start_pending_barge()
+                    self._start_pending_barge(require_words=bool(self._tool_tasks))
                 else:
                     self.user_text = ""
                     if self.duplex:
@@ -724,6 +751,8 @@ class LiveAgent:
             if not task.done():
                 self._barged.add(cid)
                 task.cancel()
+        if self._tool_tasks:
+            print("Live barge-in cancelled running tool call", file=sys.stderr, flush=True)
         if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
             self.playing_until = NOT_PLAYING
             self.agent_text = ""
@@ -776,6 +805,9 @@ class LiveAgent:
         self.metrics.tool_calls.append(
             {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))}
         )
+        safe_name = ev.name if ev.name in {"act", "find", "check", "say", "task", "draw"} else "unknown"
+        outcome = "ok" if result.get("ok", True) else "failed"
+        print(f"Live tool result: {safe_name} {outcome}", file=sys.stderr, flush=True)
         self.metrics.tool_calls_total += 1
         if result.get("ok", True):
             self.metrics.tool_calls_ok += 1

@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use freefall_client_core::protocol::Mode;
+use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, SW_SHOWNORMAL};
 use windows::core::{PCWSTR, w};
@@ -27,6 +28,90 @@ fn normalized(name: &str) -> String {
     let trimmed = name.trim().trim_matches('"');
     let lower = trimmed.to_lowercase();
     lower.strip_suffix(".exe").unwrap_or(&lower).trim().to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppAlias {
+    Browser,
+    WeChat,
+}
+
+/// Resolve the names a Live model commonly produces for the same two apps.
+fn app_alias(name: &str) -> Option<AppAlias> {
+    match normalized(name).as_str() {
+        "browser" | "web browser" | "default browser" | "浏览器" | "默认浏览器" => Some(AppAlias::Browser),
+        "wechat" | "weixin" | "微信" => Some(AppAlias::WeChat),
+        _ => None,
+    }
+}
+
+fn registry_string(root: HKEY, path: &str, value: &str) -> Option<String> {
+    let path = wide(path);
+    let value = wide(value);
+    let mut size = 0u32;
+    // SAFETY: both strings are NUL-terminated; the first call asks for the
+    // exact UTF-16 byte count of the key's default value.
+    let first = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(path.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if first.is_err() || size < 2 {
+        return None;
+    }
+    let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+    // SAFETY: the buffer is large enough for the size returned by the first
+    // call and remains live for this call.
+    let second = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(path.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if second.is_err() {
+        return None;
+    }
+    let units = (size as usize / 2).saturating_sub(1);
+    let value = String::from_utf16_lossy(&buffer[..units]);
+    let value = value.trim().trim_matches('"').trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn executable_from_command(command: &str) -> Option<String> {
+    let command = command.trim();
+    if let Some(rest) = command.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let executable = &rest[..end];
+        return (!executable.is_empty()).then(|| executable.to_string());
+    }
+    let lower = command.to_ascii_lowercase();
+    let end = lower
+        .find(".exe")
+        .map_or_else(|| command.find(char::is_whitespace).unwrap_or(command.len()), |n| n + 4);
+    let executable = command[..end].trim();
+    (!executable.is_empty()).then(|| executable.to_string())
+}
+
+fn default_browser_executable() -> Option<String> {
+    let prog_id = registry_string(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+        "ProgId",
+    )?;
+    let command = registry_string(HKEY_CLASSES_ROOT, &format!(r"{prog_id}\shell\open\command"), "")?;
+    let executable = executable_from_command(&command)?;
+    Path::new(&executable).is_file().then_some(executable)
 }
 
 fn shortcut_matches(query: &str, path: &Path) -> bool {
@@ -119,6 +204,24 @@ fn resolve(name: &str) -> Result<String, String> {
     let direct = PathBuf::from(target);
     if direct.exists() {
         return Ok(direct.to_string_lossy().into_owned());
+    }
+    if let Some(alias) = app_alias(target) {
+        match alias {
+            AppAlias::Browser => return default_browser_executable().ok_or_else(|| "open_not_found".into()),
+            AppAlias::WeChat => {
+                let shortcuts = start_menu_shortcuts();
+                let candidates = super::appindex::candidates();
+                for spelling in ["微信", "Weixin", "WeChat"] {
+                    if let Some(path) = unique_shortcut(spelling, shortcuts.iter().cloned()) {
+                        return Ok(path.to_string_lossy().into_owned());
+                    }
+                    if let Some(app) = crate::apnames::choose(spelling, &candidates) {
+                        return Ok(app.path.clone());
+                    }
+                }
+                return Err("open_not_found".into());
+            }
+        }
     }
     if let Some(shortcut) = unique_shortcut(target, start_menu_shortcuts()) {
         return Ok(shortcut.to_string_lossy().into_owned());
@@ -278,6 +381,42 @@ mod tests {
         ];
         assert_eq!(unique_shortcut("Chat", paths.clone()), None);
         assert_eq!(unique_shortcut("WeChat", paths), None);
+    }
+
+    #[test]
+    fn spoken_app_aliases_are_the_same_target() {
+        assert_eq!(app_alias("browser"), Some(AppAlias::Browser));
+        assert_eq!(app_alias("BROWSER.EXE"), Some(AppAlias::Browser));
+        assert_eq!(app_alias("浏览器"), Some(AppAlias::Browser));
+        assert_eq!(app_alias("默认浏览器"), Some(AppAlias::Browser));
+        assert_eq!(app_alias("WeChat"), Some(AppAlias::WeChat));
+        assert_eq!(app_alias("Weixin.exe"), Some(AppAlias::WeChat));
+        assert_eq!(app_alias("微信"), Some(AppAlias::WeChat));
+        assert_eq!(app_alias("微信开发者工具"), None);
+        assert_eq!(app_alias("explorer"), None);
+    }
+
+    #[test]
+    fn a_registered_browser_command_yields_its_executable() {
+        assert_eq!(
+            executable_from_command(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --single-argument %1"#
+            ),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into())
+        );
+        assert_eq!(
+            executable_from_command(r"C:\Program Files\Mozilla Firefox\firefox.exe %1"),
+            Some(r"C:\Program Files\Mozilla Firefox\firefox.exe".into())
+        );
+    }
+
+    #[test]
+    #[ignore = "uses the installed browser and WeChat on this Windows machine"]
+    fn this_machine_resolves_the_ambiguous_voice_names_to_real_apps() {
+        let browser = resolve("browser").expect("the registered default browser");
+        let wechat = resolve("WeChat").expect("the installed WeChat app");
+        assert!(Path::new(&browser).is_file(), "{browser}");
+        assert!(Path::new(&wechat).is_file(), "{wechat}");
     }
 
     #[test]
