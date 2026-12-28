@@ -50,6 +50,7 @@ mod credentials;
 mod demo_first_task;
 mod diagnostic_report;
 mod emergency_stop;
+mod focus;
 mod history;
 mod hotkey;
 mod key_verification;
@@ -138,6 +139,10 @@ struct AppState {
     updates: Arc<update_manager::UpdateManager>,
     last_connection: Arc<Mutex<Option<ConnectionSettings>>>,
     orb_position: compact_orb::PositionStore,
+    /// The app that had the keyboard before Freefall took it. A Drive
+    /// approval has to give the keyboard back, or the agent's next `type`
+    /// lands in Freefall's own window.
+    focus: Arc<focus::FocusKeeper>,
 }
 
 struct TauriEventSink(AppHandle);
@@ -1694,12 +1699,34 @@ fn confirmation_returns_to_target(
     approved && answer_insert == runtime::AnswerInsertUi::Inserting && pending_id == Some(requested_id)
 }
 
+/// Whether the keyboard has to be given back to the target app before
+/// the confirmation is answered.
+///
+/// In Drive mode the keys go to whatever window is in front. The Freefall
+/// window is in front while the user reads the card, so the keyboard has
+/// to go back to the app the agent works in *before* the yes reaches the
+/// brain: the brain sends the approved line as soon as it hears the yes,
+/// and the first characters would go to Freefall's own window.
+fn returns_the_keyboard_before_answering(approved: bool) -> bool {
+    approved
+}
+
 #[tauri::command]
 fn confirm_task(app: AppHandle, state: State<'_, AppState>, id: String, approved: bool) -> Result<(), String> {
     let snapshot = state.controller.snapshot()?;
     let pending_id = snapshot.pending_confirm.as_ref().map(|prompt| prompt.id.as_str());
     if !confirmation_returns_to_target(snapshot.answer_insert, pending_id, &id, approved) {
-        return state.session.confirm(id, approved);
+        // The Freefall window was in front while the user read the card.
+        // In Drive mode the agent's next keys go to whatever is in front,
+        // so give the keyboard back to the app it came from. This has to
+        // happen before the reply: the brain sends the approved line as
+        // soon as it hears the yes, and the keys would go to Freefall's
+        // own window if it were still in front.
+        if returns_the_keyboard_before_answering(approved) {
+            return_given_keyboard(&app, &state);
+        }
+        state.session.confirm(id, approved)?;
+        return Ok(());
     }
     let window = app.get_webview_window("main").ok_or("Freefall window is unavailable")?;
     window
@@ -1722,6 +1749,21 @@ fn confirm_task(app: AppHandle, state: State<'_, AppState>, id: String, approved
         })
         .map_err(|error| format!("could not schedule the insert confirmation: {error}"))?;
     Ok(())
+}
+
+/// Give the keyboard back to the app that had it before Freefall took it.
+/// The Freefall window stays visible: only the keyboard moves, so the
+/// user can still see what happened.
+fn return_given_keyboard(app: &AppHandle, state: &AppState) {
+    let own = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize);
+    if state.focus.restore(own) {
+        let _ = state.controller.log("focus_returned", "approved_confirmation");
+    } else {
+        let _ = state.controller.log("focus_return_failed", "no_window_to_restore");
+    }
 }
 
 fn stop_active_work(
@@ -2012,6 +2054,9 @@ fn finish_poc(app: AppHandle, state: State<'_, AppState>, code: i32) {
 fn show_main_window(app: &AppHandle, state: &AppState, autotest: bool) -> tauri::Result<()> {
     compact_orb::hide_for_main(app, state);
     if let Some(window) = app.get_webview_window("main") {
+        // Remember the app the keyboard was in, so a Drive approval can
+        // give it back (the agent's next `type` must not land here).
+        state.focus.remember(window.hwnd().ok().map(|h| h.0 as isize));
         let _ = window.unminimize();
         window.show()?;
         window.set_focus()?;
@@ -2185,6 +2230,10 @@ fn tray(app: &tauri::App, state: &AppState) -> tauri::Result<()> {
     let _ = thread::Builder::new()
         .name("freefall-tray-status".into())
         .spawn(move || {
+            // A confirmation the user cannot see is a confirmation the
+            // user cannot give: the window may be hidden (it starts
+            // hidden), so the card has to bring it up by itself.
+            let mut confirm_shown = false;
             loop {
                 thread::sleep(Duration::from_millis(600));
                 let state = app_for_thread.state::<AppState>();
@@ -2210,6 +2259,16 @@ fn tray(app: &tauri::App, state: &AppState) -> tauri::Result<()> {
                 let _ = stop_for_thread.set_enabled(tray_is_stoppable(&snapshot));
                 if let Some(tray) = app_for_thread.tray_by_id("freefall-poc") {
                     let _ = tray.set_tooltip(Some(presence.tooltip(chinese)));
+                }
+                if snapshot.pending_confirm.is_some() && !confirm_shown {
+                    confirm_shown = true;
+                    if let Err(error) = show_main_window(&app_for_thread, &state, false) {
+                        let _ = state.controller.log("window_error", error.to_string());
+                    } else {
+                        let _ = state.controller.log("confirm_shown", "raised_for_confirmation");
+                    }
+                } else if snapshot.pending_confirm.is_none() {
+                    confirm_shown = false;
                 }
             }
         });
@@ -3034,6 +3093,7 @@ fn main() {
                 )),
                 last_connection: Arc::new(Mutex::new(None)),
                 orb_position: compact_orb::PositionStore::new(compact_orb::PositionStore::default_path()),
+                focus: Arc::new(focus::FocusKeeper::new()),
             };
             app.manage(app_state.clone());
             let stored_permissions = permissions_store::load(&app_state.permissions_path);
@@ -3558,6 +3618,15 @@ mod runtime_tests {
             true
         ));
         assert!(!confirmation_returns_to_target(Inserting, None, "confirm-1", true));
+    }
+
+    #[test]
+    fn an_approved_confirmation_gives_the_keyboard_back_before_the_reply() {
+        // The brain sends the approved line the moment it hears the yes,
+        // so a yes in Drive mode has to hand the keyboard back first.
+        assert!(returns_the_keyboard_before_answering(true));
+        // A no sends nothing, so there is no keyboard to hand back.
+        assert!(!returns_the_keyboard_before_answering(false));
     }
 
     #[test]

@@ -35,6 +35,11 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    /// Where the keyboard was when the last line ran. A confirmation
+    /// card holds a line back: the Freefall window comes to the front
+    /// while the user reads it, and the approved line has to land in
+    /// the control the agent was working in, not in Freefall's window.
+    keyboard_target: Option<super::focus::KeyboardTarget>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -50,7 +55,7 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
 /// that is null (the app is in the background, so Windows reports no
 /// focus), the caret's window, then the thread's active window, then the
 /// topmost window. Each candidate must belong to the target.
-pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
+pub fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
         .last()
@@ -267,6 +272,11 @@ impl WinInput {
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        // The line the user just approved was held back while a
+        // confirmation card was in front. The keyboard belongs to the
+        // window and the control the agent was working in, not to the
+        // card, so they get it back before the first character goes out.
+        self.restore_keyboard(&front, &on_target)?;
         let driven = keys::drive(
             events,
             screen,
@@ -281,7 +291,48 @@ impl WinInput {
         );
         self.held_layout.after_batch(&self.held, layout);
         driven?;
+        // The line ran: this is where the next one has to land.
+        self.keyboard_target = super::focus::KeyboardTarget::current();
         Ok("hid-events")
+    }
+}
+
+impl WinInput {
+    /// Give the keyboard back to the window and the control the agent was
+    /// working in, when something else took them in the meantime (the
+    /// Freefall window while a confirmation card was in front).
+    ///
+    /// The window is only taken back when it is still the one the agent
+    /// was working in: another app came forward on its own (a dialog, a
+    /// notification), and the keys must not be sent there.
+    fn restore_keyboard(&mut self, front: &dyn Fn() -> isize, on_target: &dyn Fn(isize) -> bool) -> Result<(), String> {
+        let Some(target) = self.keyboard_target else {
+            return Ok(());
+        };
+        if front() == target.window {
+            // The window is still in front: only the control may have
+            // lost the focus.
+            if target.child.is_some() && super::focus::focused_child_of(target.window) != target.child {
+                super::focus::restore_child(&target);
+            }
+            super::focus::settle(&target);
+            return Ok(());
+        }
+        if !on_target(target.window) {
+            // Another app is in front and it is not the one the agent
+            // was working in: the line is refused, as the Mac client
+            // refuses to type into an app that came forward on its own.
+            return Err("off_target_window: the target app is no longer in front".into());
+        }
+        // The Freefall window took the foreground while the user read a
+        // confirmation card. Give it back, and with it the control that
+        // had the focus.
+        if !crate::win::focus::take_front(target.window) {
+            return Err("off_target_window: the target app could not be brought back to the front".into());
+        }
+        super::focus::restore_child(&target);
+        crate::win::focus::settle(&target);
+        Ok(())
     }
 }
 
@@ -362,3 +413,4 @@ impl WinInput {
         Ok(names)
     }
 }
+
