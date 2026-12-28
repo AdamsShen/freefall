@@ -22,6 +22,7 @@
 //! (checked from a Mac with `make check-windows`).
 
 pub mod background;
+pub mod apnames;
 pub mod brain;
 pub mod frame;
 pub mod hooks;

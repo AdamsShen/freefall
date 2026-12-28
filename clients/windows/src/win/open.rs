@@ -123,6 +123,13 @@ fn resolve(name: &str) -> Result<String, String> {
     if let Some(shortcut) = unique_shortcut(target, start_menu_shortcuts()) {
         return Ok(shortcut.to_string_lossy().into_owned());
     }
+    // The name of an app, the way the Mac client reads it: the file name
+    // of its shortcut, the name of its executable, the name it published
+    // (`ProductName`) or the name the installer published (`DisplayName`).
+    // `open "WeChat"` and `open "微信"` both find the same app.
+    if let Some(app) = crate::apnames::choose(target, &super::appindex::candidates()) {
+        return Ok(app.path.clone());
+    }
     Ok(target.to_string())
 }
 
@@ -173,7 +180,7 @@ pub struct Opened {
 
 /// The kind of target a name resolves to: a link, a known folder, a path
 /// that exists on disk, a Start menu shortcut, or a plain app name.
-fn kind_of(name: &str, file: &str) -> OpenKind {
+fn kind_of(name: &str) -> OpenKind {
     let target = name.trim().trim_matches('"');
     if is_link(target) {
         return if target.to_ascii_lowercase().starts_with("mailto:") {
@@ -195,7 +202,6 @@ fn kind_of(name: &str, file: &str) -> OpenKind {
     if unique_shortcut(target, start_menu_shortcuts()).is_some() {
         return OpenKind::App;
     }
-    let _ = file;
     OpenKind::App
 }
 
@@ -207,7 +213,10 @@ fn app_name_for(file: &str) -> Option<String> {
         return path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
     }
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-        return path.file_stem().and_then(|s| s.to_str()).map(str::to_string);
+        // The name the user calls the app ("微信", "Google Chrome"). It is
+        // the same name `client.state` reports for the app in front, so
+        // the brain can tell that the app it opened is the one in front.
+        return super::appindex::display_name_for_path(&path.to_string_lossy());
     }
     None
 }
@@ -223,7 +232,7 @@ pub fn open_detailed(name: &str, mode: Mode) -> Result<Opened, String> {
         return Err("bad_command: nothing opens in this mode".into());
     }
     let file = resolve(name).map_err(|_| format!("open_not_found: {name}"))?;
-    let kind = kind_of(name, &file);
+    let kind = kind_of(name);
     shell_execute(&file, mode).map_err(|error| {
         if is_link(name) || Path::new(&file).exists() {
             error
@@ -270,4 +279,23 @@ mod tests {
         assert_eq!(unique_shortcut("Chat", paths.clone()), None);
         assert_eq!(unique_shortcut("WeChat", paths), None);
     }
+
+    #[test]
+    fn the_kind_of_a_name_is_what_the_brain_expects() {
+        // The brain reads `observed.open` to know whether it opened an app, a
+        // folder, a link or a mail draft (docs/PROTOCOL.md).
+        assert_eq!(kind_of("https://example.com"), OpenKind::Url);
+        assert_eq!(kind_of("mailto:user@example.com"), OpenKind::Draft);
+        assert_eq!(kind_of("\"https://example.com\""), OpenKind::Url);
+        // A plain app name, a path and a Start menu shortcut are all apps.
+        assert_eq!(kind_of("WeChat"), OpenKind::App);
+        assert_eq!(kind_of("C:\\Windows\\System32\\notepad.exe"), OpenKind::App);
+        // A directory on disk is a folder.
+        assert_eq!(kind_of("C:\\Windows"), OpenKind::Folder);
+        assert_eq!(OpenKind::App.as_str(), "app");
+        assert_eq!(OpenKind::Folder.as_str(), "folder");
+        assert_eq!(OpenKind::Url.as_str(), "url");
+        assert_eq!(OpenKind::Draft.as_str(), "draft");
+    }
 }
+
